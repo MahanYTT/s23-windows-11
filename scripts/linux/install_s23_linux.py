@@ -534,6 +534,12 @@ def patch_system_sanpolicy(system_hive_path: str, value: int = 4) -> None:
     h.commit(system_hive_path)
 
 
+def _hivex_read_value(h, node, key: str):
+    """Return (type_int, raw_bytes) from a hivex node value, handling python-hivex value handles."""
+    vh = h.node_get_value(node, key)
+    return h.value_value(vh)
+
+
 def patch_bcd_hive(
     bcd_path: str,
     disk_guid_str: str,
@@ -541,7 +547,7 @@ def patch_bcd_hive(
     win_guid_str: str = WIN_PART_GUID,
     reserve_mpss_dsm: bool = True,
 ) -> dict:
-    """Update BCD object locators (ESP/Win) and boot policy flags via python-hivex."""
+    """Update BCD object locators (ESP/Win), default loader, and boot policy flags via python-hivex."""
     import hivex  # type: ignore
 
     esp_blob = make_gpt_bcd_locator(esp_guid_str, disk_guid_str)
@@ -553,7 +559,9 @@ def patch_bcd_hive(
     if objs is None:
         raise RuntimeError(f"Invalid BCD hive (missing Objects): {bcd_path}")
 
-    stats = {"bootmgr": 0, "loaders": 0}
+    stats = {"bootmgr": 0, "loaders": 0, "default_loader": None}
+    obj_children = list(h.node_children(objs))
+    all_guids = {h.node_name(o).lower() for o in obj_children}
 
     def set_bin_elem(elems_node, elem_id: str, data: bytes):
         el = h.node_get_child(elems_node, elem_id)
@@ -561,39 +569,102 @@ def patch_bcd_hive(
             el = h.node_add_child(elems_node, elem_id)
         h.node_set_value(el, {"key": "Element", "t": 3, "value": data})
 
-    for obj in h.node_children(objs):
+    def set_sz_elem(elems_node, elem_id: str, text: str):
+        el = h.node_get_child(elems_node, elem_id)
+        if el is None:
+            el = h.node_add_child(elems_node, elem_id)
+        h.node_set_value(el, {"key": "Element", "t": 1, "value": (text + "\x00").encode("utf-16-le")})
+
+    def set_multisz_elem(elems_node, elem_id: str, items: list[str]):
+        el = h.node_get_child(elems_node, elem_id)
+        if el is None:
+            el = h.node_add_child(elems_node, elem_id)
+        raw = ("\x00".join(items) + "\x00\x00").encode("utf-16-le")
+        h.node_set_value(el, {"key": "Element", "t": 7, "value": raw})
+
+    def read_elem_str(elems_node, elem_id: str) -> str:
+        n = h.node_get_child(elems_node, elem_id)
+        if n is None:
+            return ""
+        try:
+            _, raw_v = _hivex_read_value(h, n, "Element")
+            return raw_v.decode("utf-16-le", errors="ignore").rstrip("\x00")
+        except Exception:
+            return ""
+
+    def read_elem_multisz(elems_node, elem_id: str) -> list[str]:
+        n = h.node_get_child(elems_node, elem_id)
+        if n is None:
+            return []
+        try:
+            _, raw_v = _hivex_read_value(h, n, "Element")
+            return [s for s in raw_v.decode("utf-16-le", errors="ignore").split("\x00") if s]
+        except Exception:
+            return []
+
+    bootmgr_elems = None
+    primary_loader_guid = None
+
+    for obj in obj_children:
         guid = h.node_name(obj).lower()
         elems = h.node_get_child(obj, "Elements")
         if elems is None:
             continue
 
-        is_bootmgr = (guid == BCD_BOOTMGR_GUID)
-        has_sysroot = h.node_get_child(elems, "22000002") is not None
-        desc_node = h.node_get_child(elems, "12000004")
-        desc = ""
-        if desc_node is not None:
+        obj_type = None
+        desc_meta = h.node_get_child(obj, "Description")
+        if desc_meta is not None:
             try:
-                _, raw_d = h.node_get_value(desc_node, "Element")
-                desc = raw_d.decode("utf-16-le", errors="ignore").rstrip("\x00")
+                _, raw_t = _hivex_read_value(h, desc_meta, "Type")
+                if len(raw_t) >= 4:
+                    obj_type = struct.unpack_from("<I", raw_t, 0)[0]
             except Exception:
                 pass
+
+        is_bootmgr = (guid == BCD_BOOTMGR_GUID)
+        has_sysroot = h.node_get_child(elems, "22000002") is not None
+        has_wim_path = h.node_get_child(elems, "42000003") is not None
+        desc = read_elem_str(elems, "12000004")
         is_recovery = "recovery" in desc.lower()
 
         if is_bootmgr:
+            bootmgr_elems = elems
             set_bin_elem(elems, "11000001", esp_blob)
+            if not read_elem_str(elems, "12000002"):
+                set_sz_elem(elems, "12000002", r"\EFI\Microsoft\Boot\bootmgfw.efi")
             if dsm_blob is not None:
                 set_bin_elem(elems, "1600000b", b"\x00")
                 set_bin_elem(elems, "1700000a", dsm_blob)
             stats["bootmgr"] += 1
-        elif has_sysroot and not is_recovery:
+        elif (obj_type in (None, 0x10200003)) and has_sysroot and not has_wim_path and not is_recovery:
             set_bin_elem(elems, "11000001", win_blob)
             set_bin_elem(elems, "21000001", win_blob)
+            if not read_elem_str(elems, "12000002"):
+                set_sz_elem(elems, "12000002", r"\windows\system32\winload.efi")
+            if not desc:
+                set_sz_elem(elems, "12000004", "Windows 11")
             set_bin_elem(elems, "16000049", b"\x01")                  # testsigning Yes
             set_bin_elem(elems, "250000e0", struct.pack("<Q", 1))     # IgnoreAllFailures
             if dsm_blob is not None:
                 set_bin_elem(elems, "1600000b", b"\x00")              # badmemoryaccess No
                 set_bin_elem(elems, "1700000a", dsm_blob)
+            if primary_loader_guid is None:
+                primary_loader_guid = guid
             stats["loaders"] += 1
+        elif obj_type == 0x10200004:
+            # Windows Resume Application
+            set_bin_elem(elems, "11000001", win_blob)
+            if not read_elem_str(elems, "12000002"):
+                set_sz_elem(elems, "12000002", r"\windows\system32\winresume.efi")
+
+    if bootmgr_elems is not None and primary_loader_guid is not None:
+        cur_default = read_elem_str(bootmgr_elems, "23000003").lower()
+        if not cur_default or cur_default not in all_guids:
+            set_sz_elem(bootmgr_elems, "23000003", primary_loader_guid)
+        cur_order = [g.lower() for g in read_elem_multisz(bootmgr_elems, "24000001")]
+        if not any(g in all_guids for g in cur_order):
+            set_multisz_elem(bootmgr_elems, "24000001", [primary_loader_guid])
+        stats["default_loader"] = primary_loader_guid
 
     h.commit(bcd_path)
     return stats
@@ -1086,6 +1157,16 @@ def _resolve_disk_guid(explicit_guid: str | None) -> str:
     )
 
 
+def build_mkfs_ntfs_cmd(mkfs_ntfs: str, target: str) -> list[str]:
+    """Return mkfs.ntfs argv safe for whole-device USB Mass Storage LUNs (-F forces non-partition)."""
+    return [mkfs_ntfs, "-F", "-f", "-L", "WIN", target]
+
+
+def build_mkfs_fat_cmd(mkfs_fat: str, target: str) -> list[str]:
+    """Return mkfs.fat argv safe for whole-device USB Mass Storage LUNs (-I allows unpartitioned device)."""
+    return [mkfs_fat, "-I", "-F", "32", "-n", "ESP", target]
+
+
 def cmd_deploy_windows(args) -> int:
     assert_safe_host_target(args.win_target)
     assert_safe_host_target(args.esp_dir)
@@ -1104,7 +1185,7 @@ def cmd_deploy_windows(args) -> int:
         if not mkfs_ntfs:
             raise FileNotFoundError(f"{args.win_target} is unformatted and mkfs.ntfs was not found")
         print(f"Formatting {args.win_target} as NTFS (WIN) ...")
-        subprocess.check_call([mkfs_ntfs, "-f", "-L", "WIN", args.win_target])
+        subprocess.check_call(build_mkfs_ntfs_cmd(mkfs_ntfs, args.win_target))
 
     with tempfile.TemporaryDirectory(prefix="s23_wim_") as tmpd:
         wim_path = os.path.join(tmpd, "install.wim")
@@ -1122,27 +1203,27 @@ def cmd_deploy_windows(args) -> int:
         subprocess.check_call([wimlib, "apply", wim_path, str(args.index), args.win_target])
 
     mounted_win = False
-    win_root = args.win_target
-    if win_is_block:
-        ntfs3g = shutil.which("ntfs-3g") or shutil.which("mount.ntfs-3g") or "mount"
-        win_root = tempfile.mkdtemp(prefix="s23_win_mnt_")
-        subprocess.check_call([ntfs3g, args.win_target, win_root])
-        mounted_win = True
-
     mounted_esp = False
+    win_root = args.win_target
     esp_root = args.esp_dir
-    if os.path.exists(args.esp_dir) and not os.path.isdir(args.esp_dir):
-        if _probe_fstype(args.esp_dir) != "vfat":
-            mkfs_fat = shutil.which("mkfs.fat") or shutil.which("mkfs.vfat")
-            if not mkfs_fat:
-                raise FileNotFoundError(f"{args.esp_dir} is unformatted and mkfs.fat was not found")
-            print(f"Formatting {args.esp_dir} as FAT32 (ESP) ...")
-            subprocess.check_call([mkfs_fat, "-F", "32", "-n", "ESP", args.esp_dir])
-        esp_root = tempfile.mkdtemp(prefix="s23_esp_mnt_")
-        subprocess.check_call(["mount", "-t", "vfat", args.esp_dir, esp_root])
-        mounted_esp = True
-
     try:
+        if win_is_block:
+            ntfs3g = shutil.which("ntfs-3g") or shutil.which("mount.ntfs-3g") or "mount"
+            win_root = tempfile.mkdtemp(prefix="s23_win_mnt_")
+            subprocess.check_call([ntfs3g, args.win_target, win_root])
+            mounted_win = True
+
+        if os.path.exists(args.esp_dir) and not os.path.isdir(args.esp_dir):
+            if _probe_fstype(args.esp_dir) != "vfat":
+                mkfs_fat = shutil.which("mkfs.fat") or shutil.which("mkfs.vfat")
+                if not mkfs_fat:
+                    raise FileNotFoundError(f"{args.esp_dir} is unformatted and mkfs.fat was not found")
+                print(f"Formatting {args.esp_dir} as FAT32 (ESP) ...")
+                subprocess.check_call(build_mkfs_fat_cmd(mkfs_fat, args.esp_dir))
+            esp_root = tempfile.mkdtemp(prefix="s23_esp_mnt_")
+            subprocess.check_call(["mount", "-t", "vfat", args.esp_dir, esp_root])
+            mounted_esp = True
+
         sys_hive = os.path.join(win_root, "Windows", "System32", "config", "SYSTEM")
         print(f"Patching SanPolicy=4 in {sys_hive} ...")
         patch_system_sanpolicy(sys_hive, 4)

@@ -226,6 +226,12 @@ class UsbMscScriptTest(unittest.TestCase):
         self.assertIn('rm -f "$ACTIVE_CFG"/f*', det_only)
         self.assertIn("msc_only=1", det_only)
 
+    def test_whole_device_mkfs_commands(self):
+        ntfs_cmd = inst.build_mkfs_ntfs_cmd("/usr/bin/mkfs.ntfs", "/dev/sdb")
+        self.assertEqual(ntfs_cmd, ["/usr/bin/mkfs.ntfs", "-F", "-f", "-L", "WIN", "/dev/sdb"])
+        fat_cmd = inst.build_mkfs_fat_cmd("/usr/bin/mkfs.fat", "/dev/sda")
+        self.assertEqual(fat_cmd, ["/usr/bin/mkfs.fat", "-I", "-F", "32", "-n", "ESP", "/dev/sda"])
+
 
 class BcdAndHiveEncodingTest(unittest.TestCase):
     def test_gpt_bcd_locator_layout(self):
@@ -256,15 +262,22 @@ class BcdAndHiveEncodingTest(unittest.TestCase):
             dst = os.path.join(tmpd, "BCD")
             shutil.copy2(bcd_tpl, dst)
             stats = inst.patch_bcd_hive(dst, inst.DEFAULT_DISK_GUID)
-            self.assertGreaterEqual(stats["bootmgr"], 1)
+            self.assertEqual(stats["bootmgr"], 1)
+            self.assertEqual(stats["loaders"], 1)
+            self.assertIsNotNone(stats["default_loader"])
             h = hivex.Hivex(dst)
             objs = h.node_get_child(h.root(), "Objects")
             bm = h.node_get_child(objs, inst.BCD_BOOTMGR_GUID)
             elems = h.node_get_child(bm, "Elements")
-            _, badmem = h.node_get_value(h.node_get_child(elems, "1700000a"), "Element")
+            _, badmem = inst._hivex_read_value(h, h.node_get_child(elems, "1700000a"), "Element")
             self.assertEqual(len(badmem), 104448)
-            _, dev_loc = h.node_get_value(h.node_get_child(elems, "11000001"), "Element")
+            _, dev_loc = inst._hivex_read_value(h, h.node_get_child(elems, "11000001"), "Element")
             self.assertEqual(dev_loc, inst.make_gpt_bcd_locator(inst.ESP_PART_GUID, inst.DEFAULT_DISK_GUID))
+            _, bm_def = inst._hivex_read_value(h, h.node_get_child(elems, "23000003"), "Element")
+            self.assertEqual(bm_def.decode("utf-16-le").rstrip("\x00"), stats["default_loader"])
+            ldr_elems = h.node_get_child(h.node_get_child(objs, stats["default_loader"]), "Elements")
+            _, ldr_path = inst._hivex_read_value(h, h.node_get_child(ldr_elems, "12000002"), "Element")
+            self.assertEqual(ldr_path.decode("utf-16-le").rstrip("\x00"), r"\windows\system32\winload.efi")
 
 
 if __name__ == "__main__":
