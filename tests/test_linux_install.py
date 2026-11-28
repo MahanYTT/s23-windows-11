@@ -216,8 +216,10 @@ class UsbMscScriptTest(unittest.TestCase):
         self.assertIn("/dev/block/by-name/win", pre)
         self.assertNotIn('> "$CFG/UDC"', pre)
         self.assertIn("trap '' HUP", det)
-        self.assertIn("sleep 1", det)
-        self.assertIn('ln -sf "$M" "$ACTIVE_CFG/f9"', det)
+        self.assertIn('echo "none" > "$CFG/UDC"', det)
+        self.assertIn("ln -s \"$M\" \"$ACTIVE_CFG/f2\"", det)
+        self.assertIn("MSC_ERR failed linking", det)
+        self.assertIn("MSC_DONE", det)
         self.assertNotIn('rm -f "$ACTIVE_CFG"/f*', det)
 
         _pre2, det_only = inst.build_msc_enable_scripts("/dev/block/sda42", "/dev/block/sda43", msc_only=True)

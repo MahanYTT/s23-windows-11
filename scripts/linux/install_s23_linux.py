@@ -879,10 +879,35 @@ done
 UDC=$(cat "$CFG/UDC" 2>/dev/null || true)
 [ -n "$UDC" ] || UDC=$(ls /sys/class/udc 2>/dev/null | head -n1 || true)
 M="$CFG/functions/mass_storage.0"
-echo "" > "$CFG/UDC" 2>/dev/null || true
+
+echo "none" > "$CFG/UDC" 2>/dev/null || true
+CUR=$(cat "$CFG/UDC" 2>/dev/null || true)
+if [ -n "$CUR" ] && [ "$CUR" != "none" ]; then
+  printf '' > "$CFG/UDC" 2>/dev/null || true
+  CUR=$(cat "$CFG/UDC" 2>/dev/null || true)
+fi
+if [ -n "$CUR" ] && [ "$CUR" != "none" ]; then
+  echo "MSC_ERR failed to unbind UDC (still '$CUR')"
+  echo "MSC_DONE"
+  exit 1
+fi
+
 sleep 1
 {unlink_cmd}
-ln -sf "$M" "$ACTIVE_CFG/f9"
+rm -f "$ACTIVE_CFG/f2" "$ACTIVE_CFG/f9" 2>/dev/null || true
+if ! ln -s "$M" "$ACTIVE_CFG/f2"; then
+  echo "MSC_ERR failed linking $M -> $ACTIVE_CFG/f2"
+  echo "$UDC" > "$CFG/UDC" 2>/dev/null || true
+  echo "MSC_DONE"
+  exit 1
+fi
+if [ ! -L "$ACTIVE_CFG/f2" ]; then
+  echo "MSC_ERR symlink missing after ln -s at $ACTIVE_CFG/f2"
+  echo "$UDC" > "$CFG/UDC" 2>/dev/null || true
+  echo "MSC_DONE"
+  exit 1
+fi
+
 BOUND=0
 for _i in 1 2 3 4 5; do
   if echo "$UDC" > "$CFG/UDC" 2>/tmp/s23_msc_bind.err; then
@@ -892,11 +917,12 @@ for _i in 1 2 3 4 5; do
   sleep 1
 done
 if [ "$BOUND" = "1" ]; then
-  echo "MSC_OK UDC=$UDC cfg=$ACTIVE_CFG lun0={esp_dev} lun1={win_dev} msc_only={int(msc_only)}"
+  echo "MSC_OK UDC=$UDC cfg=$ACTIVE_CFG link=$ACTIVE_CFG/f2 lun0={esp_dev} lun1={win_dev} msc_only={int(msc_only)}"
 else
   echo "MSC_ERR failed binding $UDC: $(cat /tmp/s23_msc_bind.err 2>/dev/null || true)"
   dmesg | tail -n 15 2>/dev/null || true
 fi
+echo "MSC_DONE"
 """.lstrip()
     return preflight, detached
 
@@ -918,24 +944,38 @@ def cmd_enable_msc(args) -> int:
         "(setsid sh /tmp/s23_msc_toggle.sh >/tmp/s23_msc.log 2>&1 </dev/null &) "
         "|| (nohup sh /tmp/s23_msc_toggle.sh >/tmp/s23_msc.log 2>&1 </dev/null &)"
     )
-    print("Rebinding Recovery USB gadget to expose esp & win (waiting 4s for Linux USB enumeration)...")
-    time.sleep(4)
+    print("Rebinding Recovery USB gadget to expose esp & win (waiting for Linux USB enumeration)...")
+    time.sleep(3)
 
     log_out = ""
-    try:
-        log_out = adb_shell("cat /tmp/s23_msc.log 2>/dev/null || true", timeout=8, check=False)
-    except Exception:
-        log_out = ""
+    adb_reachable = False
+    deadline = time.monotonic() + 9.0
+    while True:
+        r = run_adb(["shell", "cat /tmp/s23_msc.log 2>/dev/null || true"], timeout=8, check=False)
+        if r.returncode == 0:
+            adb_reachable = True
+            log_out = (r.stdout + "\n" + r.stderr).strip()
+            if "MSC_DONE" in log_out or "MSC_ERR" in log_out or "MSC_OK" in log_out:
+                break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1)
 
     if log_out:
         print(log_out)
-    if "MSC_ERR" in log_out:
+    if (
+        "MSC_ERR" in log_out
+        or "cannot create symbolic link" in log_out
+        or "Invalid argument" in log_out
+        or (not msc_only and adb_reachable and "MSC_OK" not in log_out)
+    ):
         raise RuntimeError(
-            "Recovery failed to bind composite ADB+MSC gadget.\n"
-            f"{log_out}\nTry re-running with `--msc-only`."
+            "Recovery failed to attach/bind Mass Storage gadget.\n"
+            f"{log_out or '(no /tmp/s23_msc.log output)'}\n"
+            "If composite ADB+MSC is rejected by Recovery's DWC3 gadget, retry with `--msc-only`."
         )
     if msc_only:
-        print("(Note: --msc-only drops ADB while Mass Storage is active; run `adb reboot recovery` or use Recovery UI afterward.)")
+        print("(Note: --msc-only drops ADB while Mass Storage is active; reboot Recovery from the phone UI afterward.)")
 
     print(
         f"\nDetected DiskGUID={meta['disk_guid']}\n"
@@ -959,9 +999,13 @@ if [ ! -d "$CFG/configs" ]; then
 fi
 UDC=$(cat "$CFG/UDC" 2>/dev/null || true)
 [ -n "$UDC" ] || UDC=$(ls /sys/class/udc 2>/dev/null | head -n1 || true)
-echo "" > "$CFG/UDC" 2>/dev/null || true
+echo "none" > "$CFG/UDC" 2>/dev/null || true
+CUR=$(cat "$CFG/UDC" 2>/dev/null || true)
+if [ -n "$CUR" ] && [ "$CUR" != "none" ]; then
+  printf '' > "$CFG/UDC" 2>/dev/null || true
+fi
 sleep 1
-rm -f "$CFG"/configs/*/f9 2>/dev/null || true
+rm -f "$CFG"/configs/*/f2 "$CFG"/configs/*/f9 2>/dev/null || true
 echo "" > "$CFG/functions/mass_storage.0/lun.0/file" 2>/dev/null || true
 echo "" > "$CFG/functions/mass_storage.0/lun.1/file" 2>/dev/null || true
 for _i in 1 2 3 4 5; do
