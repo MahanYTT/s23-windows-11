@@ -115,34 +115,35 @@ Extracts OEM-signed GPU, modem/5G/DSP, audio/haptics, and Wi-Fi/BT firmware into
 
 ### Step 3: Partition `sda` (`userdata` -> `esp` + `win`)
 
-Back up Android `/data` first! Shrinking `sda41` (`userdata`) creates:
-- `sda42` (`esp`, 512 MiB, FAT32, GUID `11223344-5566-7788-99AA-BBCCDDEE0042`)
-- `sda43` (`win`, NTFS, GUID `11223344-5566-7788-99AA-BBCCDDEE0043`)
+Back up Android `/data` first! This edits the `sda` GPT directly from Linux (`blockdev` + `dd` + SHA-256 verification), so Recovery does **not** need `sgdisk`, `partprobe`, or `mkfs` installed. Shrinking `userdata` (`sda41`) appends:
+- `esp` (`sda42`, 512 MiB, EFI System, GUID `11223344-5566-7788-99AA-BBCCDDEE0042`)
+- `win` (`sda43`, Microsoft Basic Data, GUID `11223344-5566-7788-99AA-BBCCDDEE0043`)
 
 ```bash
 python3 scripts/linux/install_s23_linux.py partition --win-size-gb 64 --confirm-repartition
+# If Recovery held sda open, reboot Recovery so kernel sees the new sda42/sda43 nodes:
+adb reboot recovery
 ```
+
+*(If your phone uses encrypted F2FS `/data`, tap **Factory Reset -> Format Data** once in Recovery so Android formats the shrunk `userdata` cleanly; `esp` and `win` are left untouched.)*
 
 ### Step 4: Expose `esp` + `win` over USB Mass Storage & deploy Windows 11 ARM64
 
 ```bash
 python3 scripts/linux/install_s23_linux.py enable-msc
-# Inspect newly attached /dev/sdX1 (esp) and /dev/sdX2 (win) via `lsblk -o NAME,SIZE,FSTYPE,LABEL`
-sudo mkdir -p /mnt/s23_esp
-sudo mount /dev/sdX1 /mnt/s23_esp
+# Inspect the two newly attached USB disks via `lsblk -o NAME,SIZE,TRAN,FSTYPE,LABEL,MODEL`
+# Example: LUN0 (~512M esp) = /dev/sdX, LUN1 (~64G win) = /dev/sdY
 
 sudo python3 scripts/linux/install_s23_linux.py deploy-windows \
   --iso /path/to/Win11_ARM64.iso \
-  --win-target /dev/sdX2 \
-  --esp-dir /mnt/s23_esp \
+  --win-target /dev/sdY \
+  --esp-dir /dev/sdX \
   --drivers-dir ./dist_s23_drivers
 
-sync
-sudo umount /mnt/s23_esp
 python3 scripts/linux/install_s23_linux.py disable-msc
 ```
 
-`deploy-windows` applies the Windows 11 ARM64 WIM via `wimlib-imagex`, sets `SanPolicy = 4` in `SYSTEM` via `python-hivex`, writes explicit 88-byte GPT partition locators, `testsigning = Yes`, `IgnoreAllFailures`, and the 51 MiB MPSS DSM `badmemorylist` (`0xd4d00..0xd7fff`) into `BCD`, and stages drivers/firmware + `SetupComplete.cmd` (`s23_firstboot.ps1`).
+`deploy-windows` automatically formats unformatted USB `esp` (`FAT32`) / `win` (`NTFS`) targets on your Linux PC, applies the Windows 11 ARM64 WIM via `wimlib-imagex`, sets `SanPolicy = 4` in `SYSTEM` via `python-hivex`, auto-detects `sda` `DiskGUID` from `./backups/sda_gpt.bin` (or Recovery ADB), writes explicit 88-byte GPT partition locators + `testsigning = Yes` + `IgnoreAllFailures` + the 51 MiB MPSS DSM `badmemorylist` (`0xd4d00..0xd7fff`) into `BCD`, and stages drivers/firmware + `SetupComplete.cmd` (`s23_firstboot.ps1`). You can also pass an already-mounted ESP directory to `--esp-dir /mnt/s23_esp`.
 
 ### Step 5: Flash Mu-Silicium UEFI boot image to `sda25` (`boot`)
 
@@ -162,11 +163,20 @@ python3 scripts/linux/install_s23_linux.py flash-boot --image ./Mu-dm1q.img
 adb reboot
 ```
 
-To boot back into Android / Evolution X later from Lineage Recovery:
+To boot back into Android / Evolution X later from Recovery (keeps Windows partitions intact):
 
 ```bash
 python3 scripts/linux/install_s23_linux.py restore-android --image ./backups/boot_android.img
 adb reboot
+```
+
+To completely undo the Windows dual-boot and restore full-size Android `userdata`:
+
+```bash
+python3 scripts/linux/install_s23_linux.py restore-android --image ./backups/boot_android.img
+python3 scripts/linux/install_s23_linux.py restore-gpt --gpt ./backups/sda_gpt.bin --confirm-restore-gpt
+adb reboot recovery
+# Then tap Factory Reset -> Format Data in Recovery to format full-size userdata
 ```
 
 ---

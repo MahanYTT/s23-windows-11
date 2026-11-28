@@ -1,11 +1,13 @@
-"""Unit tests for native Linux installation helper & distro-agnostic Clang driver resolution."""
+"""Unit tests for native Linux installation helper, pure-Python GPT handling, and safety guardrails."""
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 import uuid
+import zlib
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "scripts", "linux"))
@@ -20,6 +22,57 @@ def _has_hivex():
         return False
 
 
+def _make_synthetic_s23_gpt(total_sectors: int = 31035392, num_entries: int = 48):
+    sec = inst.GPT_SECTOR_SIZE
+    ent_sz = 128
+    ent_len = num_entries * ent_sz
+    ent_secs = (ent_len + sec - 1) // sec
+    part_lba = 2
+    first_usable = part_lba + ent_secs + 2
+    bak_lba = total_sectors - 1
+    last_usable = bak_lba - ent_secs - 1
+
+    raw_entries = bytearray(ent_len)
+    ud_guid = "AAAAAAAA-BBBB-CCCC-DDDD-111111111141"
+    boot_guid = "AAAAAAAA-BBBB-CCCC-DDDD-111111111125"
+    # Slot 25: boot, Slot 41: userdata extending to last_usable
+    raw_entries[24 * ent_sz : 25 * ent_sz] = inst._encode_gpt_entry(
+        inst.GPT_TYPE_MICROSOFT_BASIC, boot_guid, first_usable, first_usable + 24575, 0, "boot", ent_sz
+    )
+    ud_first = first_usable + 200000
+    raw_entries[40 * ent_sz : 41 * ent_sz] = inst._encode_gpt_entry(
+        inst.GPT_TYPE_MICROSOFT_BASIC, ud_guid, ud_first, last_usable, 0, "userdata", ent_sz
+    )
+
+    ent_crc = zlib.crc32(raw_entries) & 0xFFFFFFFF
+    hdr = bytearray(92)
+    struct.pack_into(
+        "<8sIIIIQQQQ16sQIII",
+        hdr,
+        0,
+        b"EFI PART",
+        0x00010000,
+        92,
+        0,
+        0,
+        1,
+        bak_lba,
+        first_usable,
+        last_usable,
+        uuid.UUID(inst.DEFAULT_DISK_GUID).bytes_le,
+        part_lba,
+        num_entries,
+        ent_sz,
+        ent_crc,
+    )
+    struct.pack_into("<I", hdr, 16, zlib.crc32(hdr) & 0xFFFFFFFF)
+
+    dump = bytearray(inst.GPT_PRIMARY_DUMP_SECTORS * sec)
+    dump[sec : sec + 92] = hdr
+    dump[part_lba * sec : part_lba * sec + ent_len] = raw_entries
+    return bytes(dump), total_sectors * sec, ud_guid
+
+
 class SafetyGuardrailsTest(unittest.TestCase):
     def test_refuses_sdb_and_sde(self):
         for bad in ("/dev/sdb", "/dev/sdb1", "/dev/sde", "sde2", "/dev/mmcblk0"):
@@ -29,6 +82,14 @@ class SafetyGuardrailsTest(unittest.TestCase):
     def test_allows_win_partition_or_dir(self):
         inst.assert_safe_target("/dev/sda43")
         inst.assert_safe_target("/mnt/s23_win")
+
+    def test_host_target_guardrails(self):
+        with self.assertRaises(inst.SafetyError):
+            inst.assert_safe_host_target("/dev/block/sda43")
+        with self.assertRaises(inst.SafetyError):
+            inst.assert_safe_host_target("/")
+        with tempfile.TemporaryDirectory() as tmpd:
+            inst.assert_safe_host_target(tmpd)
 
     def test_validate_android_boot_image(self):
         with tempfile.NamedTemporaryFile(delete=False) as f:
@@ -43,6 +104,108 @@ class SafetyGuardrailsTest(unittest.TestCase):
             good_path = f.name
         self.addCleanup(os.unlink, good_path)
         self.assertEqual(inst.validate_android_boot_image(good_path), 4104)
+
+
+class PurePythonGptTest(unittest.TestCase):
+    def test_repartition_and_restore_roundtrip(self):
+        raw_gpt, disk_bytes, ud_guid = _make_synthetic_s23_gpt()
+        pri, bak, bak_lba, info = inst.repartition_gpt_for_windows(
+            raw_gpt, win_size_gb=64, disk_bytes=disk_bytes
+        )
+        self.assertEqual(info["disk_guid"], inst.DEFAULT_DISK_GUID)
+        self.assertEqual(info["userdata_slot"], 41)
+        self.assertEqual(info["esp_slot"], 42)
+        self.assertEqual(info["win_slot"], 43)
+
+        re_dump = bytearray(inst.GPT_PRIMARY_DUMP_SECTORS * inst.GPT_SECTOR_SIZE)
+        re_dump[inst.GPT_SECTOR_SIZE : inst.GPT_SECTOR_SIZE + len(pri)] = pri
+        reparsed = inst.parse_gpt(bytes(re_dump))
+        by_name = {e["name"]: e for e in reparsed["entries"]}
+        self.assertEqual(by_name["userdata"]["unique_guid"], ud_guid)
+        self.assertEqual(by_name["esp"]["type_guid"], inst.GPT_TYPE_EFI_SYSTEM)
+        self.assertEqual(by_name["esp"]["unique_guid"], inst.ESP_PART_GUID)
+        self.assertEqual(by_name["win"]["type_guid"], inst.GPT_TYPE_MICROSOFT_BASIC)
+        self.assertEqual(by_name["win"]["unique_guid"], inst.WIN_PART_GUID)
+        self.assertEqual(by_name["userdata"]["last_lba"] + 1, by_name["esp"]["first_lba"])
+        self.assertEqual(by_name["esp"]["last_lba"] + 1, by_name["win"]["first_lba"])
+        self.assertEqual(bak_lba, reparsed["backup_lba"] - 2)
+
+        # Refuse double repartition when esp/win exist
+        with self.assertRaises(RuntimeError):
+            inst.repartition_gpt_for_windows(bytes(re_dump), win_size_gb=16, disk_bytes=disk_bytes)
+
+        # Refuse oversized Windows partition leaving < 4 GiB userdata
+        with self.assertRaises(ValueError):
+            inst.repartition_gpt_for_windows(raw_gpt, win_size_gb=115, disk_bytes=disk_bytes)
+
+        # Round-trip restore produces original primary/entries CRCs
+        rest_pri, _rest_bak, _rest_bak_lba, _ = inst.prepare_restore_gpt(raw_gpt, bytes(re_dump))
+        orig_parsed = inst.parse_gpt(raw_gpt)
+        rest_dump = bytearray(inst.GPT_PRIMARY_DUMP_SECTORS * inst.GPT_SECTOR_SIZE)
+        rest_dump[inst.GPT_SECTOR_SIZE : inst.GPT_SECTOR_SIZE + len(rest_pri)] = rest_pri
+        rest_parsed = inst.parse_gpt(bytes(rest_dump))
+        self.assertEqual(len(rest_parsed["entries"]), len(orig_parsed["entries"]))
+        self.assertEqual(rest_parsed["raw_entries"], orig_parsed["raw_entries"])
+
+        # Refuse restore if DiskGUID differs
+        bad_raw = bytearray(raw_gpt)
+        bad_raw[inst.GPT_SECTOR_SIZE + 56] ^= 0xFF
+        with self.assertRaises(ValueError):
+            inst.parse_gpt(bytes(bad_raw))
+
+    @unittest.skipUnless(
+        os.path.isfile(os.path.join(REPO_ROOT, "backups", "gpt_sda.bin")),
+        "Local phone backup backups/gpt_sda.bin not present",
+    )
+    def test_real_s23_gpt_repartition(self):
+        with open(os.path.join(REPO_ROOT, "backups", "gpt_sda.bin"), "rb") as f:
+            raw = f.read()
+        pri, bak, bak_lba, info = inst.repartition_gpt_for_windows(raw, win_size_gb=64)
+        self.assertEqual(info["esp_slot"], 42)
+        self.assertEqual(info["win_slot"], 43)
+        re_dump = bytearray(len(raw))
+        re_dump[inst.GPT_SECTOR_SIZE : inst.GPT_SECTOR_SIZE + len(pri)] = pri
+        parsed = inst.parse_gpt(bytes(re_dump))
+        self.assertEqual(len(parsed["entries"]), 43)
+        self.assertEqual(bak_lba, parsed["backup_lba"] - 2)
+        self.assertEqual(len(bak), 3 * inst.GPT_SECTOR_SIZE)
+
+    @unittest.skipUnless(shutil.which("fdisk") is not None, "fdisk only checked on Linux hosts")
+    def test_fdisk_validates_sparse_4k_image(self):
+        total_sectors = 20000000  # ~76.3 GiB sparse file
+        raw_gpt, disk_bytes, _ = _make_synthetic_s23_gpt(total_sectors=total_sectors)
+        # Write standard GPT Protective MBR (type 0xEE) at LBA 0 so util-linux fdisk recognizes GPT
+        pmbr = bytearray(inst.GPT_SECTOR_SIZE)
+        struct.pack_into("<B3sB3sII", pmbr, 446, 0x00, b"\x00\x02\x00", 0xEE, b"\xFF\xFF\xFF", 1, total_sectors - 1)
+        pmbr[510:512] = b"\x55\xAA"
+
+        pri, bak, bak_lba, info = inst.repartition_gpt_for_windows(
+            raw_gpt, win_size_gb=32, disk_bytes=disk_bytes
+        )
+        with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as f:
+            img_path = f.name
+        self.addCleanup(os.unlink, img_path)
+        sec = inst.GPT_SECTOR_SIZE
+        with open(img_path, "wb") as f:
+            f.truncate(disk_bytes)
+            f.seek(0)
+            f.write(pmbr)
+            f.seek(sec)
+            f.write(pri)
+            f.seek(bak_lba * sec)
+            f.write(bak)
+        r = subprocess.run(
+            ["fdisk", "-b", str(sec), "-l", img_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stderr.strip(), "", msg=f"fdisk reported GPT warnings: {r.stderr}")
+        self.assertIn("Disklabel type: gpt", r.stdout)
+        self.assertIn(info["disk_guid"], r.stdout)
+        self.assertIn("512M EFI System", r.stdout)
+        self.assertIn("32G Microsoft basic data", r.stdout)
 
 
 class BcdAndHiveEncodingTest(unittest.TestCase):
