@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import zlib
 
@@ -822,36 +823,123 @@ def _resolve_phone_esp_win_devs() -> tuple[str, str, dict]:
     return e_path, w_path, meta
 
 
-def cmd_enable_msc(_args) -> int:
-    esp_dev, win_dev, meta = _resolve_phone_esp_win_devs()
-    # Expose ONLY esp and win - NEVER sdb, sde, or raw sda!
-    script = f"""
+def build_msc_enable_scripts(esp_dev: str, win_dev: str, msc_only: bool = False) -> tuple[str, str]:
+    """Return (preflight_script, detached_rebind_script) for Recovery configfs USB Mass Storage.
+
+    Running UDC unbind synchronously inside `adb shell` kills `adbd` mid-script (exit 255 / SIGHUP),
+    so preflight validates and programs lun.0/lun.1 while ADB is alive, then detached_rebind_script
+    waits 1s for `adb shell` to return 0 before rebinding the USB gadget.
+    """
+    preflight = f"""
 set -e
 CFG=/config/usb_gadget/g1
-[ -d "$CFG" ] || {{ echo "No configfs usb_gadget at $CFG"; exit 1; }}
-echo "" > "$CFG/UDC" 2>/dev/null || true
-M=$CFG/functions/mass_storage.0
+if [ ! -d "$CFG/configs" ]; then
+  CFG=""
+  for g in /config/usb_gadget/*; do
+    [ -d "$g/configs" ] && CFG="$g" && break
+  done
+fi
+[ -n "$CFG" ] || {{ echo "No configfs usb_gadget found under /config/usb_gadget"; exit 1; }}
+ACTIVE_CFG=""
+for c in "$CFG"/configs/*.1; do
+  [ -d "$c" ] && ACTIVE_CFG="$c" && break
+done
+[ -n "$ACTIVE_CFG" ] || {{ echo "No active gadget config under $CFG/configs"; exit 1; }}
+UDC=$(cat "$CFG/UDC" 2>/dev/null || true)
+[ -n "$UDC" ] || UDC=$(ls /sys/class/udc 2>/dev/null | head -n1 || true)
+[ -n "$UDC" ] || {{ echo "No USB Device Controller found under /sys/class/udc"; exit 1; }}
+M="$CFG/functions/mass_storage.0"
+mkdir -p "$M" 2>/dev/null || {{ echo "CONFIG_USB_CONFIGFS_MASS_STORAGE not enabled in this Recovery kernel"; exit 1; }}
 mkdir -p "$M/lun.0" "$M/lun.1"
 echo 1 > "$M/lun.0/removable" 2>/dev/null || true
-echo 1 > "$M/lun.1/removable" 2>/dev/null || true
+echo 0 > "$M/lun.0/ro" 2>/dev/null || true
 echo {esp_dev} > "$M/lun.0/file"
+echo 1 > "$M/lun.1/removable" 2>/dev/null || true
+echo 0 > "$M/lun.1/ro" 2>/dev/null || true
 echo {win_dev} > "$M/lun.1/file"
-LINKED=0
+echo "CFG=$CFG"
+echo "ACTIVE_CFG=$ACTIVE_CFG"
+echo "UDC=$UDC"
+""".strip()
+
+    unlink_cmd = 'rm -f "$ACTIVE_CFG"/f* 2>/dev/null || true' if msc_only else ""
+    detached = f"""#!/system/bin/sh
+trap '' HUP INT TERM
+sleep 1
+CFG=/config/usb_gadget/g1
+if [ ! -d "$CFG/configs" ]; then
+  for g in /config/usb_gadget/*; do
+    [ -d "$g/configs" ] && CFG="$g" && break
+  done
+fi
+ACTIVE_CFG=""
 for c in "$CFG"/configs/*.1; do
-  [ -d "$c" ] || continue
-  ln -sf "$M" "$c/f9"
-  LINKED=1
-  break
+  [ -d "$c" ] && ACTIVE_CFG="$c" && break
 done
-[ "$LINKED" = "1" ] || {{ echo "No active gadget config under $CFG/configs"; exit 1; }}
-UDC=$(ls /sys/class/udc | head -n1)
-echo "$UDC" > "$CFG/UDC"
-echo "MSC active on UDC=$UDC (lun0={esp_dev}, lun1={win_dev})"
-"""
-    print(adb_shell(script))
+UDC=$(cat "$CFG/UDC" 2>/dev/null || true)
+[ -n "$UDC" ] || UDC=$(ls /sys/class/udc 2>/dev/null | head -n1 || true)
+M="$CFG/functions/mass_storage.0"
+echo "" > "$CFG/UDC" 2>/dev/null || true
+sleep 1
+{unlink_cmd}
+ln -sf "$M" "$ACTIVE_CFG/f9"
+BOUND=0
+for _i in 1 2 3 4 5; do
+  if echo "$UDC" > "$CFG/UDC" 2>/tmp/s23_msc_bind.err; then
+    BOUND=1
+    break
+  fi
+  sleep 1
+done
+if [ "$BOUND" = "1" ]; then
+  echo "MSC_OK UDC=$UDC cfg=$ACTIVE_CFG lun0={esp_dev} lun1={win_dev} msc_only={int(msc_only)}"
+else
+  echo "MSC_ERR failed binding $UDC: $(cat /tmp/s23_msc_bind.err 2>/dev/null || true)"
+  dmesg | tail -n 15 2>/dev/null || true
+fi
+""".lstrip()
+    return preflight, detached
+
+
+def cmd_enable_msc(args) -> int:
+    esp_dev, win_dev, meta = _resolve_phone_esp_win_devs()
+    msc_only = bool(getattr(args, "msc_only", False))
+    preflight, detached = build_msc_enable_scripts(esp_dev, win_dev, msc_only=msc_only)
+    print(adb_shell(preflight))
+
+    with tempfile.TemporaryDirectory(prefix="s23_msc_") as tmpd:
+        sh_loc = os.path.join(tmpd, "msc_en.sh")
+        with open(sh_loc, "w", encoding="ascii", newline="\n") as f:
+            f.write(detached)
+        run_adb(["push", sh_loc, "/tmp/s23_msc_toggle.sh"])
+
+    adb_shell("rm -f /tmp/s23_msc.log && chmod +x /tmp/s23_msc_toggle.sh")
+    adb_shell(
+        "(setsid sh /tmp/s23_msc_toggle.sh >/tmp/s23_msc.log 2>&1 </dev/null &) "
+        "|| (nohup sh /tmp/s23_msc_toggle.sh >/tmp/s23_msc.log 2>&1 </dev/null &)"
+    )
+    print("Rebinding Recovery USB gadget to expose esp & win (waiting 4s for Linux USB enumeration)...")
+    time.sleep(4)
+
+    log_out = ""
+    try:
+        log_out = adb_shell("cat /tmp/s23_msc.log 2>/dev/null || true", timeout=8, check=False)
+    except Exception:
+        log_out = ""
+
+    if log_out:
+        print(log_out)
+    if "MSC_ERR" in log_out:
+        raise RuntimeError(
+            "Recovery failed to bind composite ADB+MSC gadget.\n"
+            f"{log_out}\nTry re-running with `--msc-only`."
+        )
+    if msc_only:
+        print("(Note: --msc-only drops ADB while Mass Storage is active; run `adb reboot recovery` or use Recovery UI afterward.)")
+
     print(
         f"\nDetected DiskGUID={meta['disk_guid']}\n"
-        f"Your Linux PC will see TWO separate USB disks: "
+        f"Your Linux PC should now see TWO separate USB disks: "
         f"LUN0 (~{meta['esp_mb']} MiB esp) and LUN1 (~{meta['win_gb']:.1f} GiB win).\n"
         f"Inspect them with: lsblk -o NAME,SIZE,TRAN,FSTYPE,LABEL,MODEL"
     )
@@ -860,17 +948,43 @@ echo "MSC active on UDC=$UDC (lun0={esp_dev}, lun1={win_dev})"
 
 def cmd_disable_msc(_args) -> int:
     ensure_recovery_ready()
-    script = """
+    detached = """#!/system/bin/sh
+trap '' HUP INT TERM
+sleep 1
 CFG=/config/usb_gadget/g1
+if [ ! -d "$CFG/configs" ]; then
+  for g in /config/usb_gadget/*; do
+    [ -d "$g/configs" ] && CFG="$g" && break
+  done
+fi
+UDC=$(cat "$CFG/UDC" 2>/dev/null || true)
+[ -n "$UDC" ] || UDC=$(ls /sys/class/udc 2>/dev/null | head -n1 || true)
 echo "" > "$CFG/UDC" 2>/dev/null || true
-rm -f "$CFG/configs/"*/f9 2>/dev/null || true
+sleep 1
+rm -f "$CFG"/configs/*/f9 2>/dev/null || true
 echo "" > "$CFG/functions/mass_storage.0/lun.0/file" 2>/dev/null || true
 echo "" > "$CFG/functions/mass_storage.0/lun.1/file" 2>/dev/null || true
-UDC=$(ls /sys/class/udc | head -n1)
-echo "$UDC" > "$CFG/UDC"
-echo "Restored gadget on UDC=$UDC"
-"""
-    print(adb_shell(script, check=False))
+for _i in 1 2 3 4 5; do
+  echo "$UDC" > "$CFG/UDC" 2>/dev/null && break
+  sleep 1
+done
+echo "MSC_DISABLED UDC=$UDC"
+""".lstrip()
+    with tempfile.TemporaryDirectory(prefix="s23_msc_") as tmpd:
+        sh_loc = os.path.join(tmpd, "msc_dis.sh")
+        with open(sh_loc, "w", encoding="ascii", newline="\n") as f:
+            f.write(detached)
+        run_adb(["push", sh_loc, "/tmp/s23_msc_disable.sh"])
+    adb_shell("chmod +x /tmp/s23_msc_disable.sh")
+    adb_shell(
+        "(setsid sh /tmp/s23_msc_disable.sh >/tmp/s23_msc_dis.log 2>&1 </dev/null &) "
+        "|| (nohup sh /tmp/s23_msc_disable.sh >/tmp/s23_msc_dis.log 2>&1 </dev/null &)"
+    )
+    print("Restoring normal Recovery ADB gadget (waiting 3s)...")
+    time.sleep(3)
+    log_out = adb_shell("cat /tmp/s23_msc_dis.log 2>/dev/null || true", timeout=8, check=False)
+    if log_out:
+        print(log_out)
     return 0
 
 
@@ -1096,7 +1210,13 @@ def build_parser() -> argparse.ArgumentParser:
     rg.add_argument("--confirm-restore-gpt", action="store_true", help="Confirm overwriting sda GPT table")
     rg.set_defaults(fn=cmd_restore_gpt)
 
-    sub.add_parser("enable-msc", help="Expose esp & win over USB Mass Storage in Recovery").set_defaults(fn=cmd_enable_msc)
+    em = sub.add_parser("enable-msc", help="Expose esp & win over USB Mass Storage in Recovery")
+    em.add_argument(
+        "--msc-only",
+        action="store_true",
+        help="Detach ADB interface and expose only USB Mass Storage (use if composite ADB+MSC fails to bind)",
+    )
+    em.set_defaults(fn=cmd_enable_msc)
     sub.add_parser("disable-msc", help="Restore ADB gadget in Recovery").set_defaults(fn=cmd_disable_msc)
 
     dp = sub.add_parser("deploy-windows", help="Apply Win11 ARM64 WIM & patch hives/BCD on Linux")

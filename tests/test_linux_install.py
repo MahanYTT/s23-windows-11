@@ -208,6 +208,23 @@ class PurePythonGptTest(unittest.TestCase):
         self.assertIn("32G Microsoft basic data", r.stdout)
 
 
+class UsbMscScriptTest(unittest.TestCase):
+    def test_preflight_never_unbinds_udc_and_detached_traps_hup(self):
+        pre, det = inst.build_msc_enable_scripts("/dev/block/by-name/esp", "/dev/block/by-name/win", msc_only=False)
+        self.assertIn("mass_storage.0", pre)
+        self.assertIn("/dev/block/by-name/esp", pre)
+        self.assertIn("/dev/block/by-name/win", pre)
+        self.assertNotIn('> "$CFG/UDC"', pre)
+        self.assertIn("trap '' HUP", det)
+        self.assertIn("sleep 1", det)
+        self.assertIn('ln -sf "$M" "$ACTIVE_CFG/f9"', det)
+        self.assertNotIn('rm -f "$ACTIVE_CFG"/f*', det)
+
+        _pre2, det_only = inst.build_msc_enable_scripts("/dev/block/sda42", "/dev/block/sda43", msc_only=True)
+        self.assertIn('rm -f "$ACTIVE_CFG"/f*', det_only)
+        self.assertIn("msc_only=1", det_only)
+
+
 class BcdAndHiveEncodingTest(unittest.TestCase):
     def test_gpt_bcd_locator_layout(self):
         blob = inst.make_gpt_bcd_locator(inst.ESP_PART_GUID, inst.DEFAULT_DISK_GUID)
