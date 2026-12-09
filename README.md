@@ -344,6 +344,12 @@ Proprietary Samsung/Qualcomm firmware, partition images, logs and all compiled b
 
 ---
 
+## License & Credits
+
+Licensed under the **[MIT License](LICENSE)** (`Copyright (c) 2026 MahanYTT`). You are free to use, modify, package, and upstream these drivers and tools as long as visible credit and the original copyright notice attributing **[MahanYTT](https://github.com/MahanYTT)** ([MahanYTT/s23-windows-11](https://github.com/MahanYTT/s23-windows-11)) are retained.
+
+---
+
 ## Star History
 
 <a href="https://www.star-history.com/?repos=MahanYTT%2Fs23-windows-11&type=date&legend=top-left">

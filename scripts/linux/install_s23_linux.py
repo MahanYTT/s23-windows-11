@@ -1204,12 +1204,15 @@ def cmd_deploy_windows(args) -> int:
 
     mounted_win = False
     mounted_esp = False
+    created_win_mnt = None
+    created_esp_mnt = None
     win_root = args.win_target
     esp_root = args.esp_dir
     try:
         if win_is_block:
             ntfs3g = shutil.which("ntfs-3g") or shutil.which("mount.ntfs-3g") or "mount"
-            win_root = tempfile.mkdtemp(prefix="s23_win_mnt_")
+            created_win_mnt = tempfile.mkdtemp(prefix="s23_win_mnt_")
+            win_root = created_win_mnt
             subprocess.check_call([ntfs3g, args.win_target, win_root])
             mounted_win = True
 
@@ -1220,7 +1223,8 @@ def cmd_deploy_windows(args) -> int:
                     raise FileNotFoundError(f"{args.esp_dir} is unformatted and mkfs.fat was not found")
                 print(f"Formatting {args.esp_dir} as FAT32 (ESP) ...")
                 subprocess.check_call(build_mkfs_fat_cmd(mkfs_fat, args.esp_dir))
-            esp_root = tempfile.mkdtemp(prefix="s23_esp_mnt_")
+            created_esp_mnt = tempfile.mkdtemp(prefix="s23_esp_mnt_")
+            esp_root = created_esp_mnt
             subprocess.check_call(["mount", "-t", "vfat", args.esp_dir, esp_root])
             mounted_esp = True
 
@@ -1288,11 +1292,19 @@ def cmd_deploy_windows(args) -> int:
         if mounted_esp:
             subprocess.run(["sync"], check=False)
             subprocess.run(["umount", esp_root], check=False)
-            os.rmdir(esp_root)
+        if created_esp_mnt and os.path.isdir(created_esp_mnt):
+            try:
+                os.rmdir(created_esp_mnt)
+            except OSError:
+                pass
         if mounted_win:
             subprocess.run(["sync"], check=False)
             subprocess.run(["umount", win_root], check=False)
-            os.rmdir(win_root)
+        if created_win_mnt and os.path.isdir(created_win_mnt):
+            try:
+                os.rmdir(created_win_mnt)
+            except OSError:
+                pass
     return 0
 
 

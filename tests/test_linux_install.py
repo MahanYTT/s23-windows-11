@@ -232,6 +232,53 @@ class UsbMscScriptTest(unittest.TestCase):
         fat_cmd = inst.build_mkfs_fat_cmd("/usr/bin/mkfs.fat", "/dev/sda")
         self.assertEqual(fat_cmd, ["/usr/bin/mkfs.fat", "-I", "-F", "32", "-n", "ESP", "/dev/sda"])
 
+    def test_deploy_windows_cleans_temp_mount_dir_when_mount_fails(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmpd:
+            fake_esp = os.path.join(tmpd, "esp.img")
+            with open(fake_esp, "wb") as f:
+                f.write(b"\x00" * 4096)
+            win_dir = os.path.join(tmpd, "win_root")
+            os.makedirs(win_dir, exist_ok=True)
+            created_dirs = []
+            real_mkdtemp = tempfile.mkdtemp
+
+            def tracking_mkdtemp(*a, **kw):
+                d = real_mkdtemp(*a, **kw)
+                if str(kw.get("prefix", "")).startswith("s23_"):
+                    created_dirs.append(d)
+                return d
+
+            args = mock.Mock(
+                win_target=win_dir,
+                esp_dir=fake_esp,
+                iso=os.path.join(tmpd, "dummy.iso"),
+                wim=fake_esp,
+                index=1,
+                disk_guid=inst.DEFAULT_DISK_GUID,
+                bcd_template=None,
+                drivers_dir=None,
+                fw_dir=None,
+            )
+            with open(args.iso, "wb") as f:
+                f.write(b"iso")
+
+            def fake_check_call(cmd, *a, **kw):
+                if cmd and cmd[0] == "mount":
+                    raise subprocess.CalledProcessError(32, cmd)
+                return 0
+
+            with mock.patch.object(inst, "assert_safe_host_target"), \
+                 mock.patch.object(inst, "_probe_fstype", return_value="vfat"), \
+                 mock.patch.object(inst.shutil, "which", return_value="/usr/bin/wimlib-imagex"), \
+                 mock.patch.object(inst.tempfile, "mkdtemp", side_effect=tracking_mkdtemp), \
+                 mock.patch.object(inst.subprocess, "check_call", side_effect=fake_check_call):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    inst.cmd_deploy_windows(args)
+
+            self.assertEqual(len(created_dirs), 1)
+            self.assertFalse(os.path.exists(created_dirs[0]))
+
 
 class BcdAndHiveEncodingTest(unittest.TestCase):
     def test_gpt_bcd_locator_layout(self):
