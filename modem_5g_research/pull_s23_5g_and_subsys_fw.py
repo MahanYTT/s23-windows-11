@@ -111,15 +111,44 @@ def parse_vendor_offset_from_super():
     return None
 
 
+def build_part_mount_ro_script() -> str:
+    """Return shell script that mounts modem, apnhlos, and dsp at /tmp/*_ro.
+
+    Handles recoveries where apnhlos/modem/dsp is already mounted RW (for example
+    at /vendor/firmware_mnt or /vendor/dsp), where `mount -o ro` without `-t` or
+    `--bind` fails with EBUSY.
+    """
+    return """
+mkdir -p /tmp/mdm_ro /tmp/ap_ro /tmp/dsp_ro /tmp/v_ro
+mount_ro_or_bind() {
+  DEV="/dev/block/by-name/$1"
+  DST="$2"
+  FB="$3"
+  FST="$4"
+  grep -q " $DST " /proc/mounts && return 0
+  mount -t "$FST" -o ro "$DEV" "$DST" 2>/dev/null && return 0
+  mount -o ro "$DEV" "$DST" 2>/dev/null && return 0
+  REAL=$(readlink -f "$DEV" 2>/dev/null || echo "$DEV")
+  EX=$(awk -v d="$DEV" -v r="$REAL" '$1==d || $1==r {print $2; exit}' /proc/mounts)
+  if [ -n "$EX" ] && [ -d "$EX" ]; then
+    mount --bind "$EX" "$DST" && return 0
+  fi
+  if [ -n "$FB" ] && [ -d "$FB" ] && grep -q " $FB " /proc/mounts; then
+    mount --bind "$FB" "$DST" && return 0
+  fi
+  mount -t "$FST" "$DEV" "$DST" 2>/dev/null && return 0
+  mount "$DEV" "$DST"
+}
+mount_ro_or_bind modem /tmp/mdm_ro /vendor/firmware_mnt vfat
+mount_ro_or_bind apnhlos /tmp/ap_ro /vendor/firmware_mnt vfat
+mount_ro_or_bind dsp /tmp/dsp_ro /vendor/dsp ext4
+mount | grep -E ' /(tmp/mdm_ro|tmp/ap_ro|tmp/dsp_ro) '
+""".strip()
+
+
 def mount_all_ro() -> str:
     """Mount modem, apnhlos, dsp, and super/vendor strictly read-only. Returns vendor mount dir."""
-    cmd = """
-mkdir -p /tmp/mdm_ro /tmp/ap_ro /tmp/dsp_ro /tmp/v_ro
-grep -q ' /tmp/mdm_ro ' /proc/mounts || mount -o ro /dev/block/by-name/modem /tmp/mdm_ro
-grep -q ' /tmp/ap_ro ' /proc/mounts || mount -o ro /dev/block/by-name/apnhlos /tmp/ap_ro
-grep -q ' /tmp/dsp_ro ' /proc/mounts || mount -o ro /dev/block/by-name/dsp /tmp/dsp_ro
-mount | grep -E ' /(tmp/mdm_ro|tmp/ap_ro|tmp/dsp_ro) '
-"""
+    cmd = build_part_mount_ro_script()
     rc, out = adb_shell(cmd, timeout=60)
     print(out)
     if rc != 0:

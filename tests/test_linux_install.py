@@ -280,6 +280,49 @@ class UsbMscScriptTest(unittest.TestCase):
             self.assertFalse(os.path.exists(created_dirs[0]))
 
 
+class PullFwAndSuperMountTest(unittest.TestCase):
+    def test_apnhlos_mount_script_handles_already_mounted_rw_recovery(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "modem_5g_research"))
+        import pull_s23_5g_and_subsys_fw as mdm_pull  # noqa: E402
+
+        script = mdm_pull.build_part_mount_ro_script()
+        self.assertIn("mount_ro_or_bind apnhlos /tmp/ap_ro /vendor/firmware_mnt vfat", script)
+        self.assertIn('mount -t "$FST" -o ro "$DEV" "$DST"', script)
+        self.assertIn('mount --bind "$EX" "$DST"', script)
+        self.assertIn('mount --bind "$FB" "$DST"', script)
+
+    def test_parse_vendor_offset_from_super_header_and_mount_script(self):
+        hdr = bytearray(4096)
+        idx = 4096
+        raw = bytearray(8192)
+        raw[idx : idx + 4] = b"0PLA"
+        hdr_sz = 128
+        part_off, part_cnt, part_esz = 0, 2, 52
+        ext_off, ext_cnt, ext_esz = 104, 2, 24
+        struct.pack_into("<I", raw, idx + 8, hdr_sz)
+        struct.pack_into("<3I", raw, idx + 80, part_off, part_cnt, part_esz)
+        struct.pack_into("<3I", raw, idx + 92, ext_off, ext_cnt, ext_esz)
+        tbl = idx + hdr_sz
+        # Partition 0: system_a -> extent 0
+        raw[tbl + 0 : tbl + 8] = b"system_a"
+        struct.pack_into("<4I", raw, tbl + 36, 0, 0, 1, 0)
+        # Partition 1: vendor_a -> extent 1 (sector 20480 -> byte offset 10485760)
+        raw[tbl + 52 : tbl + 60] = b"vendor_a"
+        struct.pack_into("<4I", raw, tbl + 52 + 36, 0, 1, 1, 0)
+        # Extent 0 & Extent 1
+        struct.pack_into("<QIQI", raw, tbl + ext_off + 0, 1000, 0, 2048, 0)
+        struct.pack_into("<QIQI", raw, tbl + ext_off + 24, 2000, 0, 20480, 0)
+
+        offset = inst.parse_vendor_offset_from_super_header(bytes(raw))
+        self.assertEqual(offset, 20480 * 512)
+
+        mnt_script = inst.build_vendor_ro_mount_script(offset)
+        self.assertIn(f"losetup -r -o {20480 * 512} /dev/block/loop7 /dev/block/by-name/super", mnt_script)
+        self.assertIn("mount -t erofs -o ro /dev/block/loop7 /tmp/v_ro", mnt_script)
+        self.assertIn("lptools_new --super /dev/block/by-name/super", mnt_script)
+        self.assertIn("VENDOR_RO_OK", mnt_script)
+
+
 class BcdAndHiveEncodingTest(unittest.TestCase):
     def test_gpt_bcd_locator_layout(self):
         blob = inst.make_gpt_bcd_locator(inst.ESP_PART_GUID, inst.DEFAULT_DISK_GUID)

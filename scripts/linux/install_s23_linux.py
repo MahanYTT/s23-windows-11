@@ -752,6 +752,85 @@ def cmd_backup(args) -> int:
     return 0
 
 
+def parse_vendor_offset_from_super_header(raw: bytes) -> int | None:
+    """Parse 0PLA LpMetadataHeader from the first 64 KB of super to locate vendor byte offset."""
+    idx = raw.find(b"0PLA")
+    if idx < 0 or idx + 104 > len(raw):
+        return None
+    hdr_sz = struct.unpack_from("<I", raw, idx + 8)[0]
+    part_off, part_cnt, part_esz = struct.unpack_from("<3I", raw, idx + 80)
+    ext_off, ext_cnt, ext_esz = struct.unpack_from("<3I", raw, idx + 92)
+    tbl_base = idx + hdr_sz
+    extents = []
+    for i in range(ext_cnt):
+        e_off = tbl_base + ext_off + i * ext_esz
+        if e_off + 24 > len(raw):
+            break
+        extents.append(struct.unpack_from("<QIQI", raw, e_off))
+    for i in range(part_cnt):
+        p_off = tbl_base + part_off + i * part_esz
+        if p_off + 52 > len(raw):
+            break
+        name = raw[p_off : p_off + 36].split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        _attrs, first_ext, num_ext, _grp = struct.unpack_from("<4I", raw, p_off + 36)
+        if name in ("vendor", "vendor_a", "vendor_b") and num_ext > 0 and first_ext < len(extents):
+            _ns, target_type, target_data, _ts = extents[first_ext]
+            if target_type == 0:
+                return int(target_data) * 512
+    return None
+
+
+def parse_vendor_offset_from_super() -> int | None:
+    """Dump the first 64 KB of /dev/block/by-name/super over ADB and return the vendor byte offset."""
+    adb_shell("dd if=/dev/block/by-name/super of=/tmp/super_hdr.bin bs=4096 count=16 2>/dev/null", check=False)
+    with tempfile.TemporaryDirectory(prefix="s23_super_") as tmpd:
+        local_hdr = os.path.join(tmpd, "super_hdr.bin")
+        r = run_adb(["pull", "/tmp/super_hdr.bin", local_hdr], timeout=30, check=False)
+        if r.returncode != 0 or not os.path.isfile(local_hdr):
+            return None
+        with open(local_hdr, "rb") as f:
+            raw = f.read()
+    return parse_vendor_offset_from_super_header(raw)
+
+
+def build_vendor_ro_mount_script(offset: int | None) -> str:
+    """Build shell command to mount logical vendor partition read-only at /tmp/v_ro.
+
+    Tries super loop-offset mount first (when offset is available), then falls back
+    to lptools_new / /dev/block/mapper/vendor*, and finally bind-mounts /vendor if
+    recovery already mounted it.
+    """
+    loop_block = ""
+    if offset is not None:
+        loop_block = f"""
+  setenforce 0 2>/dev/null || true
+  chcon u:object_r:block_device:s0 /dev/block/sda30 2>/dev/null || true
+  losetup -d /dev/block/loop7 2>/dev/null || true
+  if losetup -r -o {int(offset)} /dev/block/loop7 /dev/block/by-name/super 2>/dev/null; then
+    mount -t erofs -o ro /dev/block/loop7 /tmp/v_ro 2>/dev/null || mount -o ro /dev/block/loop7 /tmp/v_ro 2>/dev/null || true
+  fi
+""".rstrip()
+    return f"""
+mkdir -p /tmp/v_ro
+if ! grep -q ' /tmp/v_ro ' /proc/mounts; then{loop_block}
+fi
+if ! grep -q ' /tmp/v_ro ' /proc/mounts; then
+  lptools_new --super /dev/block/by-name/super --slot 0 --suffix _a --map 2>/dev/null || \\
+    lptools_new --super /dev/block/by-name/super --slot 1 --suffix _b --map 2>/dev/null || true
+  for d in /dev/block/mapper/vendor_a /dev/block/mapper/vendor_b /dev/block/mapper/vendor; do
+    if [ -b "$d" ]; then
+      mount -t erofs -o ro "$d" /tmp/v_ro 2>/dev/null || mount -o ro "$d" /tmp/v_ro 2>/dev/null
+      grep -q ' /tmp/v_ro ' /proc/mounts && break
+    fi
+  done
+fi
+if ! grep -q ' /tmp/v_ro ' /proc/mounts && grep -q ' /vendor ' /proc/mounts; then
+  mount --bind /vendor /tmp/v_ro 2>/dev/null || true
+fi
+grep -q ' /tmp/v_ro ' /proc/mounts && echo "VENDOR_RO_OK"
+""".strip()
+
+
 def cmd_pull_fw(_args) -> int:
     ensure_recovery_ready()
     gpu_script = os.path.join(REPO_ROOT, "gpu_research", "s23_gpu_bringup", "fw", "pull_s23_gpu_fw.py")
@@ -760,23 +839,44 @@ def cmd_pull_fw(_args) -> int:
     subprocess.check_call([sys.executable, modem_script])
 
     wifi_out = os.path.join(REPO_ROOT, "wifi_research", "s23_vendor_wifi_fw")
+    wifi_qca_out = os.path.join(wifi_out, "qca6490")
     os.makedirs(wifi_out, exist_ok=True)
-    list_cmd = (
-        "mkdir -p /tmp/v_ro && (grep -q ' /tmp/v_ro ' /proc/mounts || "
-        "for d in /dev/block/mapper/vendor_a /dev/block/mapper/vendor_b /dev/block/mapper/vendor; "
-        "do [ -b \"$d\" ] && mount -o ro \"$d\" /tmp/v_ro && break; done) && "
-        "find /tmp/v_ro -iname '*bdwlan*' -o -iname '*wlanfw*' -o -iname '*amss*' -o -iname '*Data.msc*' "
-        "-o -iname 'msnv*' -o -iname 'crnv*' -o -iname '*regdb*' 2>/dev/null"
-    )
-    found = adb_shell(list_cmd, check=False).splitlines()
-    pulled = 0
-    for rpath in found:
-        rpath = rpath.strip()
-        if not rpath.startswith("/tmp/v_ro/"):
-            continue
-        dst = os.path.join(wifi_out, os.path.basename(rpath))
-        if run_adb(["pull", rpath, dst], check=False).returncode == 0:
-            pulled += 1
+    os.makedirs(wifi_qca_out, exist_ok=True)
+
+    offset = parse_vendor_offset_from_super()
+    mount_cmd = build_vendor_ro_mount_script(offset)
+    try:
+        mnt_out = adb_shell(mount_cmd, check=False)
+        if "VENDOR_RO_OK" not in mnt_out:
+            raise RuntimeError(f"Failed mounting vendor partition read-only at /tmp/v_ro:\n{mnt_out}")
+
+        list_cmd = (
+            "find /tmp/v_ro \\( "
+            "-iname '*bdwlan*' -o -iname '*wlanfw*' -o -iname '*amss*' -o -iname '*m3.bin*' "
+            "-o -iname '*Data.msc*' -o -iname 'msnv*' -o -iname 'crnv*' -o -iname '*regdb*' "
+            "-o -iname 'hpbtfw*' -o -iname 'hpnv*' "
+            "\\) 2>/dev/null | sort -u"
+        )
+        found = adb_shell(list_cmd, check=False).splitlines()
+        pulled = 0
+        for rpath in found:
+            rpath = rpath.strip()
+            if not rpath.startswith("/tmp/v_ro/"):
+                continue
+            base = os.path.basename(rpath)
+            dst = os.path.join(wifi_out, base)
+            if run_adb(["pull", rpath, dst], check=False).returncode == 0 and os.path.isfile(dst):
+                pulled += 1
+                if "/qca6490/" in rpath:
+                    shutil.copy2(dst, os.path.join(wifi_qca_out, base))
+    finally:
+        adb_shell(
+            "umount /tmp/v_ro 2>/dev/null || true; "
+            "losetup -d /dev/block/loop7 2>/dev/null || true; "
+            "rm -f /tmp/super_hdr.bin",
+            check=False,
+        )
+
     print(f"Pulled {pulled} Wi-Fi/BT firmware files into {wifi_out}")
     return 0
 
