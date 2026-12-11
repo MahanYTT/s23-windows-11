@@ -1,9 +1,9 @@
-# Windows 11 ARM64 on the Samsung Galaxy S23 (`dm1q` / `SM-S911B`)
+# Windows 11 ARM64 on the Samsung Galaxy S23 (`dm1q` / `SM-S911B` / `SM-S911N`)
 
 [![lint](https://github.com/MahanYTT/s23-windows-11/actions/workflows/lint.yml/badge.svg)](https://github.com/MahanYTT/s23-windows-11/actions/workflows/lint.yml)
 [![GitHub Stars](https://img.shields.io/github/stars/MahanYTT/s23-windows-11?style=flat)](https://github.com/MahanYTT/s23-windows-11/stargazers)
 
-Native **Windows 11 Pro 24H2 ARM64 (`10.0.26100`)** on the **Samsung Galaxy S23** (Snapdragon 8 Gen 2 for Galaxy, `SM8550-AC`, "Kailua").
+Native **Windows 11 Pro 24H2 ARM64 (`10.0.26100`)** on the **Samsung Galaxy S23** (`dm1q` — `SM-S911B`, `SM-S911N`, `SM-S911U/U1/W`, `SM-S9110/C`; Snapdragon 8 Gen 2 for Galaxy, `SM8550-AC`, "Kailua").
 This repository contains the ARM64 kernel drivers, UEFI DXE patches, ACPI SSDTs, kernel research probes and PC-side tooling used to bring the phone up.
 
 > [!CAUTION]
@@ -28,7 +28,7 @@ This repository contains the ARM64 kernel drivers, UEFI DXE patches, ACPI SSDTs,
 
 | Area | Status | Notes |
 |---|---|---|
-| UEFI / ACPI | **WORKS ✅** | Custom [`MahanYTT/Mu-Silicium`](https://github.com/MahanYTT/Mu-Silicium) UEFI boot image on `sda25` ([prebuilt `Mu-dm1q.img`](https://github.com/MahanYTT/Mu-Silicium/releases)) with `S23DisplayFixDxe` ([`display_research/`](display_research/)), `S23Pcie0Dxe` (`QCA6490` PCIe0 RC + ACPI SSDT), S23 `MemoryMapLib`, `dm1q.dtb`, and upstream `Project-Silicium/Device-Binaries` (`dm2q`) XBL DXEs; boots WinPE and full Windows 11 Pro 24H2. |
+| UEFI / ACPI | **WORKS ✅** | Custom [`MahanYTT/Mu-Silicium`](https://github.com/MahanYTT/Mu-Silicium) UEFI boot image on `sda25` ([prebuilt `Mu-dm1q.img`](https://github.com/MahanYTT/Mu-Silicium/releases)) with `S23DisplayFixDxe` ([`display_research/`](display_research/)), `S23Pcie0Dxe` (`QCA6490` PCIe0 RC + ACPI SSDT), S23 `MemoryMapLib`, universal 4-SoC `dm1q.dtb` (`Kalama`/`KalamaP` v1 & v2 for all `r01..r13+` PCB revisions and `SM-S911B`/`SM-S911N` variants), and upstream `Project-Silicium/Device-Binaries` (`dm2q`) XBL DXEs; boots WinPE and full Windows 11 Pro 24H2. |
 | CPU | **WORKS ✅** | Native ARM64 execution across all 8 cores on Snapdragon 8 Gen 2 for Galaxy (`SM8550-AC`); resident dynamic EPSS DVFS & 41-sensor TSENS thermal governor + `s23perfctl.ps1` CLI ([`drivers/s23perf/`](drivers/s23perf/)). |
 | RAM | **WORKS ✅** | Usable Windows memory map with reserved subsystem carve-outs for daily desktop and GPU workloads; full stress and suspend-retention qualification still pending. |
 | UFS / installation | **WORKS ✅** | Installed Windows 11 boots directly from 4 KiB-sector UFS partition `sda43` (`/dev/block/by-name/win`) with Android LUNs isolated (`SanPolicy = 4`); native Linux installer available ([`docs/LINUX_INSTALL.md`](docs/LINUX_INSTALL.md), [`scripts/linux/install_s23_linux.py`](scripts/linux/install_s23_linux.py)); Windows-host automation still pending. |
