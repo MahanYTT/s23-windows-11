@@ -1,21 +1,22 @@
 /** @file
-  S23DisplayFixDxe.c - Samsung Galaxy S23 (dm1q / SM8550-AC) Command-Mode Display Auto-Refresh & Wake Fix v4
+  S23DisplayFixDxe.c - Samsung Galaxy S23 (dm1q / SM8550-AC) Command-Mode Display Auto-Refresh & Wake Fix v5
 
   1. Ensures apps-smmu@15000000 MDP Context Bank (SID 0x1C00..0x1C04) is in Stage-1 Identity
-     Pass-Through (SCTLR=0x000000E0, M=0, FSR cleared) so DXE Heap allocations at 0xBAB00000+
-     never corrupt XBL TTBR0 page tables or trigger MDP underflow (0xFF00FF purple/RGB stripes).
-  2. Full 5-register SM8550 G116Gate on DISP_CC (0x0AF00000).
-  3. Verifies and heals MDP VIG0 (0x0AE05000) and VIG1 (0x0AE07000) linear 32bpp scanout from
-     0xB8000000 (stride 4320 = 0x10E0, format 0x000237FF, unpack 0x03020001, op_mode 0).
-  4. Arms TEAR_CHECK_EN (0x0AE36284=1) and AUTOREFRESH_CONFIG (0x0AE362B4=0x80000002) and kicks
-     CTL_0_START (0x0AE1601C=1) before sampling frame/TE deltas, then checks panel state via
-     DSI0 BTA (0x04 RDDID, 0x0A POWER_MODE, 0x52 BRIGHTNESS) and wakes S6E3FAC via DSI0 TPG-FIFO
-     (including MIPI_DSI_COMPRESSION_MODE 0x07=0x01 and CASET/PASET) only when asleep, dimmed, or stalled.
+     Pass-Through (SCTLR=0x000000E0, M=0, FSR cleared) so DXE Heap allocations never corrupt
+     XBL TTBR0 page tables or trigger MDP underflow (0xFF00FF purple/RGB stripes).
+  2. Full 5-register SM8550 G116Gate on DISP_CC (0x0AF00000) before any MDSS MMIO access.
+  3. Read-only diagnostic logging of CTL_0, VIG0, VIG1, and DSC_0 scanout state (never overwrites
+     active XBL SSPP unpack, PE_OVERRIDE, or single-LM right-half OUT_XY=540 registers).
+  4. Live DSI0 BTA check (0x04 RDDID, 0x0A POWER_MODE, 0x52 BRIGHTNESS): leaves an active awake
+     panel untouched; restores brightness/Display-On via TPG-FIFO when dimmed; and performs full
+     Samsung DM1_S6E3FAC_AMB606AW01 Sleep-Out + 89-byte DSC 1.1 PPS (0x0A) + 2-slice (0xBD)
+     re-initialization via DSI0 embedded DDR DMA whenever waking from Sleep-In or reset.
 **/
 
 #include <Uefi.h>
 #include <Guid/EventGroup.h>
 #include <Library/ArmLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -42,7 +43,6 @@
 #define MDP_VP_0_VIG_0_BASE               (MDSS_BASE + 0x05000ULL)
 #define MDP_VP_0_VIG_1_BASE               (MDSS_BASE + 0x07000ULL)
 #define MDP_SSPP_SRC_SIZE                 0x00ULL
-#define MDP_SSPP_SRC_IMG_SIZE             0x04ULL
 #define MDP_SSPP_SRC_XY                   0x08ULL
 #define MDP_SSPP_OUT_SIZE                 0x0CULL
 #define MDP_SSPP_OUT_XY                   0x10ULL
@@ -52,8 +52,11 @@
 #define MDP_SSPP_SRC_UNPACK               0x34ULL
 #define MDP_SSPP_SRC_OP_MODE              0x38ULL
 
-#define MDP_CTL_0_FLUSH                   (MDSS_BASE + 0x16018ULL)
+#define MDP_CTL_0_LAYER_LM0               (MDSS_BASE + 0x16000ULL)
+#define MDP_CTL_0_TOP                     (MDSS_BASE + 0x16014ULL)
 #define MDP_CTL_0_START                   (MDSS_BASE + 0x1601CULL)
+#define MDP_CTL_0_DSC_ACTIVE              (MDSS_BASE + 0x160E8ULL)
+#define MDP_CTL_0_INTF_ACTIVE             (MDSS_BASE + 0x160F4ULL)
 
 /* INTF_1 @ MDSS + 0x36000 */
 #define MDP_INTF_1_FLC_EN                 (MDSS_BASE + 0x360A8ULL)
@@ -65,12 +68,18 @@
 #define MDP_INTF_1_AUTOREFRESH_CONFIG     (MDSS_BASE + 0x362B4ULL)
 #define MDP_INTF_1_AUTOREFRESH_STATUS     (MDSS_BASE + 0x362C0ULL)
 
+/* DSC_0 @ MDSS + 0x81000 */
+#define MDP_DSC_0_COMMON_MODE             (MDSS_BASE + 0x81000ULL)
+#define MDP_DSC_0_ENC0_CFG                (MDSS_BASE + 0x81130ULL)
+
 /* DSI0_CTRL @ MDSS + 0x94000 */
 #define DSI0_BASE                         (MDSS_BASE + 0x94000ULL)
 #define DSI0_CTRL                         (DSI0_BASE + 0x004ULL)
 #define DSI0_STATUS                       (DSI0_BASE + 0x008ULL)
 #define DSI0_CMD_MODE_DMA_CTRL            (DSI0_BASE + 0x03CULL)
+#define DSI0_DMA_CMD_OFFSET               (DSI0_BASE + 0x048ULL)
 #define DSI0_DMA_CMD_LENGTH               (DSI0_BASE + 0x04CULL)
+#define DSI0_DMA_FIFO_CTRL                (DSI0_BASE + 0x050ULL)
 #define DSI0_RDBK_DATA0                   (DSI0_BASE + 0x06CULL)
 #define DSI0_CMD_MODE_DMA_SW_TRIGGER      (DSI0_BASE + 0x090ULL)
 #define DSI0_INT_CTRL                     (DSI0_BASE + 0x110ULL)
@@ -81,8 +90,6 @@
 #define DSI0_CMD_COMPRESSION_MODE_CTRL    (DSI0_BASE + 0x2A8ULL)
 
 #define AUTOREFRESH_ENABLE_60HZ           0x80000002U
-#define S23_FB_PHYS_ADDR                  0xB8000000U
-#define S23_FB_STRIDE_BYTES               0x000010E0U
 
 #ifndef S23_ENABLE_DSI_TPG_WAKE
 #define S23_ENABLE_DSI_TPG_WAKE           1
@@ -138,15 +145,15 @@ EnsureAppsSmmuMdpIdentityPassThrough (
   IN BOOLEAN  VerboseLog
   )
 {
-  UINT32  Id0;
-  UINT32  Id1;
-  UINT32  NumSmr;
-  UINT32  NumCb;
-  UINT32  PgSz;
-  UINT32  NumPages;
-  UINT64  CbBase;
-  UINT32  I;
-  BOOLEAN NeedTlbSync = FALSE;
+  UINT32   Id0;
+  UINT32   Id1;
+  UINT32   NumSmr;
+  UINT32   NumCb;
+  UINT32   PgSz;
+  UINT32   NumPages;
+  UINT64   CbBase;
+  UINT32   I;
+  BOOLEAN  NeedTlbSync = FALSE;
 
   Id0 = Rd32 (APPS_SMMU_GR0_ID0);
   Id1 = Rd32 (APPS_SMMU_GR0_ID1);
@@ -214,7 +221,7 @@ EnsureAppsSmmuMdpIdentityPassThrough (
 
     if (VerboseLog) {
       DEBUG ((DEBUG_WARN,
-        "S23DisplayFixDxe v4: SMMU SMR[%u]=0x%08X S2CR=0x%08X CB%u SCTLR=0x%08X->0x%08X FSR=0x%08X sGFSR=0x%08X\n",
+        "S23DisplayFixDxe v5: SMMU SMR[%u]=0x%08X S2CR=0x%08X CB%u SCTLR=0x%08X->0x%08X FSR=0x%08X sGFSR=0x%08X\n",
         I, Smr, Rd32 (APPS_SMMU_GR0_S2CR (I)), CbIdx, SctlrBefore,
         Rd32 (CbAddr + 0x000ULL), FsrBefore, Rd32 (APPS_SMMU_GR0_sGFSR)));
     }
@@ -232,65 +239,37 @@ EnsureAppsSmmuMdpIdentityPassThrough (
 }
 
 STATIC VOID
-VerifyAndHealMdpVigPipes (
-  IN BOOLEAN  VerboseLog
+LogMdpScanoutState (
+  VOID
   )
 {
-  UINT32   V0Sz   = Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_SIZE);
-  UINT32   V0Addr = Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC0_ADDR);
-  UINT32   V0Str  = Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_YSTRIDE0);
-  UINT32   V0Fmt  = Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_FORMAT);
-  UINT32   V0Unp  = Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_UNPACK);
-  UINT32   V0Op   = Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_OP_MODE);
-  UINT32   V1Sz   = Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_SIZE);
-  UINT32   V1Addr = Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC0_ADDR);
-  UINT32   V1Str  = Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_YSTRIDE0);
-  UINT32   V1Fmt  = Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_FORMAT);
-  UINT32   V1Unp  = Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_UNPACK);
-  UINT32   V1Op   = Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_OP_MODE);
-  BOOLEAN  Healed = FALSE;
+  DEBUG ((DEBUG_WARN,
+    "S23DisplayFixDxe v5: CTL0 LM0=0x%08X TOP=0x%08X DSC_ACT=0x%08X INTF_ACT=0x%08X DSC0=0x%08X/0x%08X\n",
+    Rd32 (MDP_CTL_0_LAYER_LM0),
+    Rd32 (MDP_CTL_0_TOP),
+    Rd32 (MDP_CTL_0_DSC_ACTIVE),
+    Rd32 (MDP_CTL_0_INTF_ACTIVE),
+    Rd32 (MDP_DSC_0_COMMON_MODE),
+    Rd32 (MDP_DSC_0_ENC0_CFG)));
 
-  if (VerboseLog) {
-    DEBUG ((DEBUG_WARN,
-      "S23DisplayFixDxe v4: VIG0 SZ=0x%08X ADDR=0x%08X STR=0x%04X FMT=0x%08X OP=0x%08X | VIG1 ADDR=0x%08X STR=0x%04X FMT=0x%08X\n",
-      V0Sz, V0Addr, V0Str, V0Fmt, V0Op, V1Addr, V1Str, V1Fmt));
-  }
+  DEBUG ((DEBUG_WARN,
+    "S23DisplayFixDxe v5: VIG0 SZ=0x%08X OUT_XY=0x%08X ADDR=0x%08X STR=0x%04X FMT=0x%08X UNP=0x%08X OP=0x%08X\n",
+    Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_SIZE),
+    Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_OUT_XY),
+    Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC0_ADDR),
+    Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_YSTRIDE0),
+    Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_FORMAT),
+    Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_UNPACK),
+    Rd32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_OP_MODE)));
 
-  if ((V0Sz != 0U) &&
-      ((V0Addr != S23_FB_PHYS_ADDR) || (V0Str != S23_FB_STRIDE_BYTES) ||
-       (V0Fmt != 0x000237FFU) || (V0Unp != 0x03020001U) || ((V0Op & 1U) != 0U))) {
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_SIZE,     0x0924021CU);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_IMG_SIZE, 0x09240438U);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_XY,       0x00000000U);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_OUT_SIZE,     0x0924021CU);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_OUT_XY,       0x00000000U);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC0_ADDR,    S23_FB_PHYS_ADDR);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_YSTRIDE0, S23_FB_STRIDE_BYTES);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_FORMAT,   0x000237FFU);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_UNPACK,   0x03020001U);
-    Wr32 (MDP_VP_0_VIG_0_BASE + MDP_SSPP_SRC_OP_MODE,  0x00000000U);
-    Healed = TRUE;
-  }
-
-  if ((V1Sz != 0U) &&
-      ((V1Addr != S23_FB_PHYS_ADDR) || (V1Str != S23_FB_STRIDE_BYTES) ||
-       (V1Fmt != 0x000237FFU) || (V1Unp != 0x03020001U) || ((V1Op & 1U) != 0U))) {
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_SIZE,     0x0924021CU);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_IMG_SIZE, 0x09240438U);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_XY,       0x0000021CU);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_OUT_SIZE,     0x0924021CU);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_OUT_XY,       0x00000000U);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC0_ADDR,    S23_FB_PHYS_ADDR);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_YSTRIDE0, S23_FB_STRIDE_BYTES);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_FORMAT,   0x000237FFU);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_UNPACK,   0x03020001U);
-    Wr32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_OP_MODE,  0x00000000U);
-    Healed = TRUE;
-  }
-
-  if (Healed) {
-    Wr32 (MDP_CTL_0_FLUSH, 0x00042005U);
-  }
+  DEBUG ((DEBUG_WARN,
+    "S23DisplayFixDxe v5: VIG1 SZ=0x%08X SRC_XY=0x%08X OUT_XY=0x%08X ADDR=0x%08X UNP=0x%08X OP=0x%08X\n",
+    Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_SIZE),
+    Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_XY),
+    Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_OUT_XY),
+    Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC0_ADDR),
+    Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_UNPACK),
+    Rd32 (MDP_VP_0_VIG_1_BASE + MDP_SSPP_SRC_OP_MODE)));
 }
 
 STATIC BOOLEAN
@@ -408,6 +387,72 @@ Dsi0SendTpgFifoPkt (
 }
 
 STATIC BOOLEAN
+Dsi0SendDdrDmaPkt (
+  IN CONST UINT32  *Dwords,
+  IN UINT32        NumDwords
+  )
+{
+  EFI_PHYSICAL_ADDRESS  DmaPage = 0xFFFF0000ULL;
+  EFI_STATUS            Status;
+  UINT32                *Buf;
+  UINT32                SavedDmaCtrl;
+  UINT32                SavedFifoCtrl;
+  UINT32                DmaCtrl;
+  UINT32                IntCtrl;
+  UINT32                FinalInt = 0;
+  UINT32                I;
+  BOOLEAN               Done = FALSE;
+
+  if ((NumDwords == 0U) || (NumDwords > 256U) || !Dsi0WaitIdle ()) {
+    return FALSE;
+  }
+
+  Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, 1, &DmaPage);
+  if (EFI_ERROR (Status)) {
+    return FALSE;
+  }
+
+  Buf = (UINT32 *)(UINTN)DmaPage;
+  for (I = 0; I < NumDwords; I++) {
+    Buf[I] = Dwords[I];
+  }
+  WriteBackInvalidateDataCacheRange ((VOID *)Buf, (UINTN)NumDwords * sizeof (UINT32));
+
+  SavedDmaCtrl  = Rd32 (DSI0_CMD_MODE_DMA_CTRL);
+  SavedFifoCtrl = Rd32 (DSI0_DMA_FIFO_CTRL);
+
+  Wr32 (DSI0_TPG_MAIN_CONTROL, 0U);
+
+  DmaCtrl  = SavedDmaCtrl;
+  DmaCtrl &= ~((1U << 31) | (1U << 30) | (1U << 29) | (1U << 24));
+  DmaCtrl |= (1U << 28) | (1U << 26);
+  Wr32 (DSI0_CMD_MODE_DMA_CTRL, DmaCtrl);
+  Wr32 (DSI0_DMA_FIFO_CTRL, SavedFifoCtrl | (1U << 20) | (1U << 16));
+
+  IntCtrl = Rd32 (DSI0_INT_CTRL);
+  Wr32 (DSI0_INT_CTRL, (IntCtrl & 0xAAEEAAFEU) | 1U);
+
+  Wr32 (DSI0_DMA_CMD_OFFSET, (UINT32)DmaPage);
+  Wr32 (DSI0_DMA_CMD_LENGTH, NumDwords * 4U);
+  Wr32 (DSI0_CMD_MODE_DMA_SW_TRIGGER, 1U);
+
+  for (I = 0; I < 100U; I++) {
+    FinalInt = Rd32 (DSI0_INT_CTRL);
+    if ((FinalInt & 1U) != 0U) {
+      Wr32 (DSI0_INT_CTRL, (FinalInt & 0xAAEEAAFEU) | 1U);
+      Done = TRUE;
+      break;
+    }
+    gBS->Stall ((I < 25U) ? 20U : 1000U);
+  }
+
+  Wr32 (DSI0_DMA_FIFO_CTRL, SavedFifoCtrl);
+  Wr32 (DSI0_CMD_MODE_DMA_CTRL, SavedDmaCtrl);
+  gBS->FreePages (DmaPage, 1);
+  return Done;
+}
+
+STATIC BOOLEAN
 Dsi0ReadDcsShortBta (
   IN  UINT8   Reg,
   IN  UINT32  MaxRet,
@@ -489,23 +534,43 @@ TryDsi0S6e3facWakeFallback (
   IN BOOLEAN  SendSleepOut
   )
 {
-  STATIC CONST UINT32  PktUnlock9f[2] = { 0xC0390003U, 0xFFA5A59FU }; /* 9F A5 A5 */
-  STATIC CONST UINT32  PktUnlockF0[2] = { 0xC0390003U, 0xFF5A5AF0U }; /* F0 5A 5A */
-  STATIC CONST UINT32  PktUnlockF1[2] = { 0xC0390003U, 0xFF5A5AF1U }; /* F1 5A 5A */
-  STATIC CONST UINT32  PktUnlockFc[2] = { 0xC0390003U, 0xFF5A5AFCU }; /* FC 5A 5A */
-  STATIC CONST UINT32  PktDscEn[1]    = { 0x80070001U };              /* DT=0x07 DSC Enable (0x01) */
-  STATIC CONST UINT32  PktSlpOut[1]   = { 0x80050011U };              /* 11 (Sleep Out) */
-  STATIC CONST UINT32  PktCaset[3]    = { 0xC0390005U, 0x0400002AU, 0xFFFFFF37U }; /* 2A 00 00 04 37 */
-  STATIC CONST UINT32  PktPaset[3]    = { 0xC0390005U, 0x0900002BU, 0xFFFFFF23U }; /* 2B 00 00 09 23 */
-  STATIC CONST UINT32  PktTeOn[1]     = { 0x80150035U };              /* 35 00 (TE ON) */
-  STATIC CONST UINT32  PktWrCtrld[1]  = { 0x80152853U };              /* 53 28 (BCTRL|BL on) */
-  STATIC CONST UINT32  PktDbvMax[2]   = { 0xC0390003U, 0xFFFF0751U }; /* 51 07 FF */
-  STATIC CONST UINT32  PktLatchF7[1]  = { 0x80150FF7U };              /* F7 0F (update latch) */
-  STATIC CONST UINT32  PktDispOn[1]   = { 0x80050029U };              /* 29 (Display On) */
-  STATIC CONST UINT32  PktLockFc[2]   = { 0xC0390003U, 0xFFA5A5FCU }; /* FC A5 A5 */
-  STATIC CONST UINT32  PktLockF1[2]   = { 0xC0390003U, 0xFFA5A5F1U }; /* F1 A5 A5 */
-  STATIC CONST UINT32  PktLockF0[2]   = { 0xC0390003U, 0xFFA5A5F0U }; /* F0 A5 A5 */
-  STATIC CONST UINT32  PktLock9f[2]   = { 0xC0390003U, 0xFF5A5A9FU }; /* 9F 5A 5A */
+  STATIC CONST UINT32  PktUnlock9f[2]  = { 0xC0390003U, 0xFFA5A59FU }; /* 9F A5 A5 */
+  STATIC CONST UINT32  PktUnlockF0[2]  = { 0xC0390003U, 0xFF5A5AF0U }; /* F0 5A 5A */
+  STATIC CONST UINT32  PktUnlockF1[2]  = { 0xC0390003U, 0xFF5A5AF1U }; /* F1 5A 5A */
+  STATIC CONST UINT32  PktUnlockFc[2]  = { 0xC0390003U, 0xFF5A5AFCU }; /* FC 5A 5A */
+  STATIC CONST UINT32  PktSlpOut[1]    = { 0x80050011U };              /* 11 (Sleep Out) */
+  STATIC CONST UINT32  PktB0AcF6[2]    = { 0xC0290004U, 0xF6AC00B0U }; /* B0 00 AC F6 */
+  STATIC CONST UINT32  PktF6_25[1]     = { 0x801525F6U };              /* F6 25 */
+  STATIC CONST UINT32  PktB009F6[2]    = { 0xC0290004U, 0xF60900B0U }; /* B0 00 09 F6 */
+  STATIC CONST UINT32  PktF6_22[1]     = { 0x801522F6U };              /* F6 22 */
+  STATIC CONST UINT32  PktB00FF6[2]    = { 0xC0290004U, 0xF60F00B0U }; /* B0 00 0F F6 */
+  STATIC CONST UINT32  PktF6_01[1]     = { 0x801501F6U };              /* F6 01 */
+  STATIC CONST UINT32  PktF4_44[1]     = { 0x801544F4U };              /* F4 44 */
+  STATIC CONST UINT32  Pkt60_00[1]     = { 0x80150060U };              /* 60 00 */
+  STATIC CONST UINT32  PktCaset[3]     = { 0xC0390005U, 0x0400002AU, 0xFFFFFF37U }; /* 2A 00 00 04 37 */
+  STATIC CONST UINT32  PktPaset[3]     = { 0xC0390005U, 0x0900002BU, 0xFFFFFF23U }; /* 2B 00 00 09 23 */
+  STATIC CONST UINT32  PktDscEn[1]     = { 0x80070001U };              /* DT=0x07 DSC Enable (0x01) */
+  /* Exact DM1_S6E3FAC_AMB606AW01 89-byte DSC 1.1 (1080x2340, 2x 540x117 slices, 8bpc/8bpp) PPS */
+  STATIC CONST UINT32  PktDscPps[24]   = {
+    0xC00A0059U, 0x89000011U, 0x24098030U, 0x75003804U,
+    0x1C021C02U, 0x0E020002U, 0x640B2000U, 0x0C000700U,
+    0xDF00D400U, 0xF0100018U, 0x00200C03U, 0x330B0B06U,
+    0x382A1C0EU, 0x69625446U, 0x7B797770U, 0x02017E7DU,
+    0x40090001U, 0xFC19BE09U, 0xF819FA19U, 0x781A381AU,
+    0xF62AB61AU, 0x742B342BU, 0xF46B743BU, 0xFFFFFF00U
+  };
+  STATIC CONST UINT32  PktBd2181[2]    = { 0xC0290003U, 0xFF8121BDU }; /* BD 21 81 */
+  STATIC CONST UINT32  PktB02FBd[2]    = { 0xC0290004U, 0xBD2F00B0U }; /* B0 00 2F BD */
+  STATIC CONST UINT32  PktBd0002[2]    = { 0xC0290003U, 0xFF0200BDU }; /* BD 00 02 */
+  STATIC CONST UINT32  PktTeOn[1]      = { 0x80150035U };              /* 35 00 (TE ON) */
+  STATIC CONST UINT32  PktWrCtrld[1]   = { 0x80152853U };              /* 53 28 (BCTRL|BL on) */
+  STATIC CONST UINT32  PktDbvMax[2]    = { 0xC0390003U, 0xFFFF0751U }; /* 51 07 FF */
+  STATIC CONST UINT32  PktLatchF7[1]   = { 0x80150FF7U };              /* F7 0F (update latch) */
+  STATIC CONST UINT32  PktDispOn[1]    = { 0x80050029U };              /* 29 (Display On) */
+  STATIC CONST UINT32  PktLockFc[2]    = { 0xC0390003U, 0xFFA5A5FCU }; /* FC A5 A5 */
+  STATIC CONST UINT32  PktLockF1[2]    = { 0xC0390003U, 0xFFA5A5F1U }; /* F1 A5 A5 */
+  STATIC CONST UINT32  PktLockF0[2]    = { 0xC0390003U, 0xFFA5A5F0U }; /* F0 A5 A5 */
+  STATIC CONST UINT32  PktLock9f[2]    = { 0xC0390003U, 0xFF5A5A9FU }; /* 9F 5A 5A */
 
   UINT32  EscCbcr = Rd32 (DISP_CC_MDSS_ESC0_CLK_CBCR);
   UINT32  DsiCtrl = Rd32 (DSI0_CTRL);
@@ -521,19 +586,42 @@ TryDsi0S6e3facWakeFallback (
     DelayMs (20);
   }
 
-  DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v4: Running DSI0 TPG-FIFO S6E3FAC wake (SlpOut=%u)\n", SendSleepOut ? 1U : 0U));
+  DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v5: Running S6E3FAC wake (SlpOut=%u)\n", SendSleepOut ? 1U : 0U));
 
   (VOID)Dsi0SendTpgFifoPkt (PktUnlock9f, 2);
   (VOID)Dsi0SendTpgFifoPkt (PktUnlockF0, 2);
   (VOID)Dsi0SendTpgFifoPkt (PktUnlockF1, 2);
   (VOID)Dsi0SendTpgFifoPkt (PktUnlockFc, 2);
-  (VOID)Dsi0SendTpgFifoPkt (PktDscEn,    1);
+
   if (SendSleepOut) {
-    (VOID)Dsi0SendTpgFifoPkt (PktSlpOut, 1);
-    DelayMs (120);
+    (VOID)Dsi0SendTpgFifoPkt (PktSlpOut,  1);
+    DelayMs (10);
+    (VOID)Dsi0SendTpgFifoPkt (PktB0AcF6,  2);
+    (VOID)Dsi0SendTpgFifoPkt (PktF6_25,   1);
+    (VOID)Dsi0SendTpgFifoPkt (PktB009F6,  2);
+    (VOID)Dsi0SendTpgFifoPkt (PktF6_22,   1);
+    (VOID)Dsi0SendTpgFifoPkt (PktB00FF6,  2);
+    (VOID)Dsi0SendTpgFifoPkt (PktF6_01,   1);
+    (VOID)Dsi0SendTpgFifoPkt (PktF4_44,   1);
+    (VOID)Dsi0SendTpgFifoPkt (Pkt60_00,   1);
+    (VOID)Dsi0SendTpgFifoPkt (PktLatchF7, 1);
+    DelayMs (110);
+
+    (VOID)Dsi0SendTpgFifoPkt (PktCaset,   3);
+    (VOID)Dsi0SendTpgFifoPkt (PktPaset,   3);
+
+    if ((Rd32 (MDP_CTL_0_DSC_ACTIVE) & 0x3U) != 0U) {
+      BOOLEAN  PpsOk;
+      (VOID)Dsi0SendTpgFifoPkt (PktDscEn,  1);
+      PpsOk = Dsi0SendDdrDmaPkt (PktDscPps, 24);
+      (VOID)Dsi0SendTpgFifoPkt (PktBd2181, 2);
+      (VOID)Dsi0SendTpgFifoPkt (PktB02FBd, 2);
+      (VOID)Dsi0SendTpgFifoPkt (PktBd0002, 2);
+      (VOID)Dsi0SendTpgFifoPkt (PktLatchF7, 1);
+      DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v5: Sent DSC 1.1 PPS + 2-slice BD config (PpsOk=%u)\n", PpsOk ? 1U : 0U));
+    }
   }
-  (VOID)Dsi0SendTpgFifoPkt (PktCaset,   3);
-  (VOID)Dsi0SendTpgFifoPkt (PktPaset,   3);
+
   (VOID)Dsi0SendTpgFifoPkt (PktTeOn,    1);
   (VOID)Dsi0SendTpgFifoPkt (PktWrCtrld, 1);
   (VOID)Dsi0SendTpgFifoPkt (PktDbvMax,  2);
@@ -585,8 +673,6 @@ MonitorAndHealRefresh (
   if (((DsiCtrl & 0x05U) != 0x05U) || ((SyncVsync & (1U << 19)) == 0U)) {
     return;
   }
-
-  VerifyAndHealMdpVigPipes (FALSE);
 
   FlcEn    = Rd32 (MDP_INTF_1_FLC_EN);
   (VOID)FlcEn;
@@ -689,10 +775,10 @@ S23DisplayFixEntryPoint (
     UINT32  ArSt2;
 
     DEBUG ((DEBUG_WARN,
-      "S23DisplayFixDxe v4: G116Gate OPEN (HW=0x%08X DSI0=0x%08X DSC_CMD=0x%08X SYNC=0x%08X UR=0x%08X)\n",
+      "S23DisplayFixDxe v5: G116Gate OPEN (HW=0x%08X DSI0=0x%08X DSC_CMD=0x%08X SYNC=0x%08X UR=0x%08X)\n",
       HwVer, DsiCtrl, DscCmd, SyncVs, UrCnt));
 
-    VerifyAndHealMdpVigPipes (TRUE);
+    LogMdpScanoutState ();
 
     if (((DsiCtrl & 0x05U) == 0x05U) && ((SyncVs & (1U << 19)) != 0U)) {
       UINT32  TearEn  = Rd32 (MDP_INTF_1_TEAR_CHECK_EN);
@@ -718,7 +804,7 @@ S23DisplayFixEntryPoint (
     }
 
     DEBUG ((DEBUG_WARN,
-      "S23DisplayFixDxe v4: 35ms delta FC=0x%08X->0x%08X TE=0x%08X->0x%08X AR_ST=%u->%u\n",
+      "S23DisplayFixDxe v5: 35ms delta FC=0x%08X->0x%08X TE=0x%08X->0x%08X AR_ST=%u->%u\n",
       Fc1, Fc2, Te1, Te2, ArSt1, ArSt2));
 
 #if S23_ENABLE_DSI_TPG_WAKE
@@ -753,15 +839,15 @@ S23DisplayFixEntryPoint (
         if (((Pwr & 0x14U) != 0x14U) || (Dbv <= 0x0010U) ||
             ((Fc2 == Fc1) && (Te2 == Te1))) {
           NeedWake = TRUE;
-          NeedSlp  = ((Pwr & 0x10U) == 0U) || ((Fc2 == Fc1) && (Te2 == Te1));
+          NeedSlp  = ((Pwr & 0x10U) == 0U);
         }
         DEBUG ((DEBUG_WARN,
-          "S23DisplayFixDxe v4: BTA RDDID=0x%08X(ok=%u) Pwr=0x%02X Dbv=0x%04X NeedWake=%u Slp=%u\n",
+          "S23DisplayFixDxe v5: BTA RDDID=0x%08X(ok=%u) Pwr=0x%02X Dbv=0x%04X NeedWake=%u Slp=%u\n",
           D0Id, OkId ? 1U : 0U, Pwr, Dbv, NeedWake ? 1U : 0U, NeedSlp ? 1U : 0U));
       } else if ((Fc2 == Fc1) && (Te2 == Te1)) {
         NeedWake = TRUE;
         NeedSlp  = TRUE;
-        DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v4: BTA read failed & frame/TE stalled -> forcing wake\n"));
+        DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v5: BTA read failed & frame/TE stalled -> forcing full wake\n"));
       }
 
       if (NeedWake) {
@@ -777,7 +863,7 @@ S23DisplayFixEntryPoint (
 
     MonitorAndHealRefresh (FALSE);
   } else {
-    DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v4: 5-register G116Gate CLOSED at DXE entry; skipping MMIO\n"));
+    DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v5: 5-register G116Gate CLOSED at DXE entry; skipping MMIO\n"));
   }
 
   Status = gBS->CreateEvent (
@@ -800,7 +886,7 @@ S23DisplayFixEntryPoint (
                   &mExitBootEvent
                   );
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v4: CreateEventEx(ExitBootServices) failed: %r\n", Status));
+    DEBUG ((DEBUG_WARN, "S23DisplayFixDxe v5: CreateEventEx(ExitBootServices) failed: %r\n", Status));
   }
 
   return EFI_SUCCESS;
